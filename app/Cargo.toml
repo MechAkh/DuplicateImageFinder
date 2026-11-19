@@ -1,0 +1,50 @@
+[package]
+name = "dupapp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Duplicate Image Finder V2: the Tauri 2 shell"
+publish = false
+
+[lib]
+name = "dupapp"
+path = "src/lib.rs"
+
+# The app. No unit tests here: the test harness would link Tauri (and its
+# comctl32 v6 imports) without the manifest that tauri-build embeds.
+[[bin]]
+name = "DuplicateImageFinderV2"
+path = "src/main.rs"
+test = false
+
+# Writes the generated test pictures for probe\app_smoke.py.
+[[example]]
+name = "app_make_images"
+path = "../probe/app_make_images.rs"
+
+[features]
+# Embed the frontend and serve it over tauri://. There is no dev server in
+# this project, so every build uses it.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+dirs = "7.0.0"
+dupcore = { path = "../core" }
+dupimg = { path = "../img" }
+dupshell = { path = "../shell" }
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tauri = "2.12.7"
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-dialog = "2.8.4"
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-window-state = "2.5.0"
+
+[build-dependencies]
+tauri-build = "2.7.6"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+tempfile = "3.27.0"

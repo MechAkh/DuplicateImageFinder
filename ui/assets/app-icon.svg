@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Two copies of one picture: a teal frame behind, the photo in front. -->
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="#20242b"/>
+  <rect x="168" y="184" width="520" height="440" rx="72" fill="#5ccbc2"/>
+  <rect x="336" y="400" width="520" height="440" rx="72" fill="#e8eaee"/>
+  <circle cx="480" cy="540" r="58" fill="#5ccbc2"/>
+  <path d="M336 760 L516 600 L640 708 L724 640 L856 752 L856 768 A72 72 0 0 1 784 840 L408 840 A72 72 0 0 1 336 768 Z" fill="#20242b"/>
+</svg>

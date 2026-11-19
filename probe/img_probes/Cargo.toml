@@ -1,0 +1,19 @@
+# dupimg probes (DESIGN 11). Its own workspace, so the main workspace
+# manifest stays untouched. Run from this folder, for example:
+#   cargo run --release --bin img_colour -- <scratch folder>
+[package]
+name = "img_probes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+dupimg = { path = "../../img" }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+rayon = "1"
+
+[profile.release]
+opt-level = 3
+panic = "unwind"

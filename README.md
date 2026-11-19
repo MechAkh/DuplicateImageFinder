@@ -1,0 +1,458 @@
+# Duplicate Image Finder (V2)
+
+Find duplicate and near-duplicate images across any number of folders,
+review them group by group, mark the copies you do not want, and move them
+to the **Recycle Bin**. Nothing is ever deleted permanently, and Undo puts
+the files back where they were.
+
+V2 is a rewrite of the Python/Tk app in Rust and Tauri 2. It is one
+standalone Windows `.exe` (Windows 10/11, x64), version 2.0.0.
+
+![Results view, dark theme, two duplicate groups](docs/screenshot.png)
+
+---
+
+## What's new in V2
+
+- A new UI with dark and light themes (or follow the system). Each group is
+  a contact sheet that wraps into rows, with the best copy first.
+- Colour-aware matching: two images must also have similar colours, so the
+  same icon in red and in blue, or a black and a white image, no longer
+  match.
+- Optional matching of rotated or mirrored copies (all 8 turns and flips).
+- Exact copies are found even when the image cannot be decoded, by a
+  content hash of the file bytes.
+- Safe Recycle Bin handling: a file that Windows would delete permanently is
+  refused and left untouched, and Undo restores the exact recycled item.
+- Faster comparing for large libraries, with a search method chosen by a
+  measured cost model.
+- HEIC/HEIF, AVIF, JPEG XL, JPEG XR and camera RAW through Windows Imaging
+  Component, when the matching Windows codec is installed.
+
+---
+
+## Install
+
+### Option A: download the `.exe`
+
+When a release exists, download `DuplicateImageFinderV2.exe` from the
+Releases page of this repository. No release is published yet; until
+then, use Option B.
+
+The exe is a single file. Put it anywhere and double-click it. It needs no
+installer and no admin rights.
+
+The app needs the **Microsoft Edge WebView2 Runtime**. Windows 11 includes
+it. On Windows 10 you may need to install it from Microsoft first.
+
+### Option B: build it
+
+See the next section. The result is `dist\DuplicateImageFinderV2.exe`
+(16,677,376 bytes).
+
+---
+
+## Build the exe yourself
+
+You need:
+
+- Rust (rustup) with the MSVC target.
+- The Visual Studio C++ build tools.
+
+Node is **not** needed. The UI is static HTML, CSS and JavaScript with no
+build step.
+
+Double-click `build.bat`, or run it from a Command Prompt in the project
+root:
+
+```bat
+build.bat
+```
+
+It runs this command with `CARGO_TARGET_DIR=target`, then copies the exe to
+`dist\`:
+
+```bat
+cargo build --release -p dupapp --bin DuplicateImageFinderV2
+```
+
+The script ends with a `pause`, so the window stays open until you press a
+key. The result:
+
+```
+dist\DuplicateImageFinderV2.exe
+```
+
+---
+
+## How to use it
+
+### 1. Choose folders
+
+Click **Add folders…**, or drag folders or files from Explorer onto the
+window. A dropped file adds the folder that holds it. To remove a folder
+from the list, select it and press <kbd>Delete</kbd> or
+<kbd>Backspace</kbd>. The folder list is not saved between launches.
+
+Options:
+
+- **Include subfolders**: scan the folders recursively.
+- **Minimum match**: a slider from 70 % to 100 % (default 90 %). A one-line
+  hint says what each level finds.
+- **Also match rotated or mirrored copies**: off by default.
+- **Reuse cached fingerprints**: on by default. See
+  [Scan cache and settings](#scan-cache-and-settings).
+
+Click **Scan**. The progress shows the phase (discovering, fingerprinting,
+comparing, grouping), the counts, the rate and the time left. **Cancel**
+stops the scan and keeps the previous results.
+
+Files the scan cannot read are listed under **Unreadable files**, with the
+reason.
+
+### 2. Review results
+
+A summary line shows the reclaimable space, the number of groups and
+duplicates, the number of images scanned, and the scan time.
+
+- **Sort**: Most space first, Most files first, Closest match first, By
+  folder path.
+- **Filter by path**: type in the box (<kbd>Ctrl</kbd>+<kbd>F</kbd>);
+  <kbd>Esc</kbd> clears it.
+
+Each group is a card. Its images wrap into rows, like a contact sheet; a
+large group is read by scrolling down, never sideways. The best copy is
+first and has a **Best** badge. The other copies show **Exact** (the bytes
+are identical) or the match percentage. A rotated or mirrored copy says how
+it is turned. Each tile shows the file name, folder, resolution, size and
+date.
+
+Right-click a tile (or press the context-menu key, or
+<kbd>Shift</kbd>+<kbd>F10</kbd>) for: **Open**, **Show in Explorer**,
+**Copy path**, **View larger**, **Keep this one**.
+
+**View larger** (or <kbd>Enter</kbd>) opens the viewer with a large image.
+<kbd>Left</kbd> and <kbd>Right</kbd> step through the group, <kbd>Space</kbd>
+marks the image, <kbd>C</kbd> toggles a side-by-side compare with the best
+copy, and <kbd>Esc</kbd> closes the viewer.
+
+### 3. Select what to delete
+
+Tick the box on a tile, or press <kbd>Space</kbd> on the focused tile. The
+arrow keys, <kbd>Home</kbd> and <kbd>End</kbd> move the focus.
+
+Per group:
+
+- **Keep best only** marks every copy except the best one.
+- **Clear** removes the marks of that group.
+
+For all groups, choose a **Keep** rule and click **Auto-select**. It marks
+every copy except one keeper per group:
+
+| Keep rule           | Keeps in each group                      |
+|---------------------|------------------------------------------|
+| Highest resolution  | the file with the highest resolution     |
+| Lowest resolution   | the file with the lowest resolution      |
+| Largest file        | the largest file                         |
+| Smallest file       | the smallest file                        |
+| Newest              | the newest file                          |
+| Oldest              | the oldest file                          |
+| Prefer a folder…    | a file inside the folder you choose      |
+
+Auto-select always keeps one file per group.
+
+### 4. Delete and undo
+
+**Delete to Recycle Bin** (or the <kbd>Delete</kbd> key) moves the marked
+files to the Recycle Bin. There is no permanent delete in the app.
+
+**Undo** (<kbd>Ctrl</kbd>+<kbd>Z</kbd>, or the Undo button) puts the last
+batch back in its original place. You can undo several batches, one after
+the other. The undo history lasts until the next completed scan, or until
+the app closes. After that, the files stay in the Recycle Bin, and you can
+restore them from Windows.
+
+The app **refuses** a file, leaves it untouched and shows the reason, when
+Windows would delete it permanently:
+
+- the drive has no Recycle Bin (network shares, many USB sticks);
+- the drive's bin is set to "Don't move files to the Recycle Bin";
+- the file is at least 90 % of the bin's maximum size.
+
+A file that changed (size or modified time) since the scan is refused too.
+
+### Keyboard
+
+| Key                                   | Action                                        |
+|---------------------------------------|-----------------------------------------------|
+| <kbd>Delete</kbd> / <kbd>Backspace</kbd> | Remove the selected folder from the list   |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd>           | Filter by path                                |
+| <kbd>Esc</kbd>                        | Clear the filter; close the viewer            |
+| Arrow keys, <kbd>Home</kbd>, <kbd>End</kbd> | Move between tiles                      |
+| <kbd>Space</kbd>                      | Mark or unmark the focused tile               |
+| <kbd>Enter</kbd>                      | View larger                                   |
+| Context-menu key, <kbd>Shift</kbd>+<kbd>F10</kbd> | Tile menu                         |
+| <kbd>Delete</kbd>                     | Delete the marked files to the Recycle Bin    |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd>           | Undo the last delete                          |
+| <kbd>Left</kbd> / <kbd>Right</kbd> (viewer) | Previous / next image in the group      |
+| <kbd>C</kbd> (viewer)                 | Toggle side-by-side compare with the best copy |
+
+### Other behaviour
+
+- Only one copy of the app runs. A second launch brings the open window to
+  the front.
+- The window size, position and maximised state are remembered.
+
+---
+
+## How detection works
+
+This is a summary. [docs/DESIGN.md](docs/DESIGN.md) has the details and the
+measurements.
+
+**Discovery.** The app walks the folders without following junctions or
+symbolic links. It skips `$RECYCLE.BIN` and `System Volume Information`.
+OneDrive "online-only" files are skipped and counted, because reading them
+would download them.
+
+Formats decoded natively: JPEG, PNG, GIF, BMP, TIFF, WebP, TGA, PNM, ICO,
+QOI. Through Windows Imaging Component, when the matching Windows codec is
+installed: HEIC/HEIF/AVIF, JPEG XL, JPEG XR and camera RAW.
+
+**Fingerprint.** Each file is read once. From the bytes the app computes:
+
+- a BLAKE3 content hash, for exact copies (this works even when the image
+  cannot be decoded);
+- a reduced-size decode, with the shortest side at least 256 px (JPEG goes
+  through WIC's codec at its DCT scale);
+- the EXIF orientation, applied (for the HEIF family, the container
+  rotation, applied once);
+- a 32×32 grey base;
+- a dHash and a pHash, 64 bits each;
+- a 4×4 RGB colour grid;
+- the hashes of all 8 rotations and mirrorings.
+
+**Pair test.** Two images match when both hashes are within
+`round(64 × (1 − m/100))` bits of each other (6 bits at 90 %), **and** their
+colour grids are within `0.03 + (100 − m) × 0.002` (0.05 at 90 %, range
+0.03–0.09). Here `m` is the minimum match. The colour gate is new in V2.
+
+**Candidate search.** Brute force with hardware POPCNT, or multi-index
+hashing when a measured cost model says it is cheaper (high minimum match,
+large libraries). Measured search times at 200,000 images (DESIGN.md
+section 5):
+
+| Min match | Rotated/mirrored | Brute force | Multi-index | Chosen |
+|---|---|---|---|---|
+| 90 | off | 3.3 s | 4.3 s | brute force |
+| 90 | on | 13.4 s | 63 s | brute force |
+| 95 | off / on | 2.8 / 10.3 s | 0.22 / 1.1 s | multi-index |
+| 98 | off / on | 2.3 / 10.6 s | 0.20 / 0.18 s | multi-index |
+| 100 | off / on | 2.5 / 12.2 s | 0.03 / 0.26 s | multi-index |
+
+**Grouping.** Complete linkage: every member of a group must match every
+other member. V1 chained A≈B≈C into one group even when A and C differ.
+
+**Speed.** A first scan (no cache) of 500 JPEGs of 12 MP plus 50 PNGs runs
+at 360 files/s, against V1's 350 (1.03×), while V2 computes more per file.
+A rescan reads the cache.
+
+---
+
+## Scan cache and settings
+
+The app keeps its data in `%LOCALAPPDATA%\DuplicateImageFinderV2\`:
+
+| File                  | Contents                                      |
+|-----------------------|-----------------------------------------------|
+| `settings.json`       | Settings                                      |
+| `fingerprints.sqlite3`| Fingerprint cache                             |
+| `crash.log`           | Crash log, written only on a panic            |
+
+The cache is an SQLite database keyed by path, size and modified time. A
+rescan fingerprints only the files that changed. If the cache is broken,
+the app ignores it and scans without it. A change to the fingerprint
+algorithm (`ALGO_VERSION`, now 2) makes the old rows invalid.
+
+To scan without the cache, untick **Reuse cached fingerprints** (the
+choice is saved with the other settings).
+
+The **Settings** button at the top of the left panel shows:
+
+- the theme: Dark (default), Light or System;
+- the cache size, with **Clear cache**;
+- the app and data paths.
+
+---
+
+## Changes from V1
+
+These V1 bugs are fixed in V2:
+
+1. **Permanent deletes.** V1 used Send2Trash with no-confirm flags. On a
+   drive without a Recycle Bin, and for a file too big for the bin, Windows
+   then deletes permanently without asking. A probe proved the too-big case
+   on C:. V2 refuses those files.
+2. **Undo by path.** V1 restored by original path only, so an older
+   recycled file with the same path could come back too. V2 restores the
+   exact recycled item and leaves no ghost entry in the bin.
+3. **Recycle Bin scanned.** Scanning a drive root walked into
+   `$RECYCLE.BIN`, so deleted files came back as "duplicates".
+4. **OneDrive downloads.** Online-only files were read, which downloaded
+   them.
+5. **Chained groups.** Grouping (union-find) chained dissimilar images
+   together.
+6. **Greyscale only.** Hashing ignored colour, so recoloured graphics and
+   flat images of different colours (black vs white) matched.
+7. **Undecodable files dropped.** Files the decoder could not open were
+   dropped, so two byte-identical copies of, for example, a HEIC were never
+   found.
+8. **Stale cache use time.** The cache never refreshed its "last used" time
+   on a hit.
+9. **Double reads.** Each file was read twice (once more for MD5), and every
+   file path was resolved separately.
+
+---
+
+## Limitations
+
+- Windows only (Recycle Bin, Explorer and WIC are Windows APIs).
+- HEIC, AVIF, JPEG XL and RAW decode only with the Windows codec installed.
+  Without it, those files match only as exact copies, and show a
+  placeholder tile.
+- HEIC rotation was tested with a file written by Windows' own HEIF
+  encoder, not with real phone photos.
+- Matching is by appearance hashes, not by content: crops, heavy edits,
+  large overlays or watermarks, and greyscale or recoloured copies are not
+  matched (the colour gate keeps a greyscale copy out on purpose).
+- A truncated JPEG still decodes (the missing part is grey), so it may or
+  may not match its complete original.
+- Very flat or near-uniform images have noisy perceptual hashes; for them
+  the colour gate does most of the work.
+- Greedy complete-linkage grouping: in a chain A≈B≈C where A and C differ,
+  C may end up in another group or in none.
+- Files on drives without a Recycle Bin, or too big for it, are refused and
+  must be deleted by hand.
+- When the Recycle Bin is full, Windows removes its oldest items, so Undo of
+  an older batch can report "no longer in the Recycle Bin".
+- Delete takes about 8 ms per file and Undo about 13 ms per file (thousands
+  of files take tens of seconds).
+- The undo history is in memory only; it ends when the app closes.
+- With very large results (around 60,000 files at large tile sizes) the
+  result list can reach the WebView's maximum element height, and the end
+  of the list may not show.
+- Online-only cloud files are skipped, not scanned.
+- Junctions and symbolic links are not followed.
+- "Open" and "Show in Explorer" are tested by hand only; the automatic
+  tests cover the Explorer command line, not a real Explorer window.
+- A first scan is only a little faster than V1, because decoding JPEGs
+  dominates; the large gains are in comparing (large libraries), the cache,
+  and the UI.
+
+---
+
+## Project layout
+
+```
+Cargo.toml          workspace: core, img, shell, app (version 2.0.0, edition 2024)
+build.bat           release build → dist\DuplicateImageFinderV2.exe
+core\   dupcore     engine, no GUI: discover, similarity, index (MIH/brute),
+                    group, select (auto-select), cache (SQLite), settings, scan
+img\    dupimg      decode (WIC, jpeg-decoder, image), hashes, thumbnails
+shell\  dupshell    Recycle Bin (IFileOperation, pre-check, restore),
+                    Explorer reveal, open
+app\    dupapp      Tauri 2 app: backend.rs (all logic, no Tauri types),
+                    main.rs (commands, events, window), thumbproto.rs
+                    (thumb:// protocol), fingerprint.rs, paths.rs, args.rs,
+                    crash.rs; tests\backend.rs
+ui\                 static frontend: index.html, css\app.css, js\ (main, api,
+                    results, viewer, ui, util, mock), assets\app-icon.svg
+docs\               DESIGN.md, IPC.md, screenshot.png
+tools\make_icons\   renders ui\assets\app-icon.svg to app\icons\ (own Cargo.lock)
+probe\              probes and benchmarks
+```
+
+`docs\DESIGN.md` describes the design and its measurements. `docs\IPC.md`
+is the contract between the UI and the backend.
+
+Probes in `probe\`:
+
+| Probe                    | What it checks                                            |
+|--------------------------|-----------------------------------------------------------|
+| `shell_recycle.rs`       | Recycle Bin behaviour, cases 1–7, including the too-big file |
+| `shell_send2trash_v1.py` | V1's delete path                                          |
+| `img_probes\`            | Its own cargo workspace: decoder speed and accuracy, colour gate calibration, codecs |
+| `img_throughput_v1.py`   | V2 vs V1 speed (needs V1's `.venv`)                       |
+| `core_bench_group\`      | Search and grouping benchmark                             |
+| `app_make_images.rs`     | Test images for the smoke test                            |
+| `app_smoke.py`           | Smoke test of the built exe                               |
+
+## Development
+
+Run these from the project root.
+
+### Tests
+
+All crates:
+
+```powershell
+cargo test --workspace
+```
+
+One crate at a time:
+
+```powershell
+cargo test -p dupcore   # 66 tests
+cargo test -p dupimg    # 24 tests
+cargo test -p dupshell  # 11 tests
+cargo test -p dupapp    # 13 tests
+```
+
+The `dupshell` and `dupapp` tests move temporary files into the real
+Recycle Bin and restore them.
+
+### Lint and format
+
+```powershell
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+```powershell
+cargo fmt --all
+```
+
+### Smoke test of the built exe
+
+```powershell
+py -3 -B probe\app_smoke.py
+```
+
+It starts the exe with remote debugging on port 9341 at
+`--window-pos=2700,120`, scans generated images, and checks the groups,
+thumbnails, delete and undo. It saves a screenshot to
+`probe\out\app_smoke.png`.
+
+It uses the real `%LOCALAPPDATA%\DuplicateImageFinderV2` (settings and
+cache). It does not run while the app is already open, because only one
+copy of the app runs at a time.
+
+### UI without the backend
+
+Serve `ui\` with any static server, for example:
+
+```powershell
+py -3 -m http.server 5179 --directory ui
+```
+
+Then open `http://127.0.0.1:5179/`. The UI runs on a mock backend. Mock
+switches go in the query string: `?mock=results,large,slow,none,fail,errors,cmderr`
+and `groups=N`.
+
+Inside the app, the mock loads only when `?mock` is given. Without the
+backend, the app shows an error page.
+
+---
+
+## License
+
+[MIT](LICENSE). Copyright holder: MechAkh.

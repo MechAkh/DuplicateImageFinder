@@ -1,0 +1,362 @@
+# Duplicate Image Finder V2: design
+
+A Rust remake of `..\DuplicateImageFinder` (Python/Tk, called "V1" below).
+V2 is a Tauri 2 app: a GUI-free Rust engine, a Windows shell crate, a thin
+Tauri shell, and a static HTML/CSS/JS UI in WebView2. The UI ↔ backend
+contract is in [IPC.md](IPC.md). This file is the authority for behaviour;
+when code and this file disagree, fix one of them on purpose.
+
+## 1. Layout
+
+```
+DuplicateImageFinderV2/
+├── Cargo.toml            workspace: core, img, shell, app
+├── core/   (dupcore)     pure logic, no pixels: discovery, the IPC data
+│                         types, similarity, index, grouping, auto-select,
+│                         cache, settings, and the scan pipeline (which
+│                         calls a `Fingerprinter` trait). Tested with
+│                         synthetic fingerprints. No GUI, no Tauri.
+├── img/    (dupimg)      pixels: decode (native + WIC), EXIF orientation,
+│                         fingerprint computation, thumbnail rendering and
+│                         the thumbnail LRU. Tested with generated images.
+├── shell/  (dupshell)    Windows only: Recycle Bin delete with a
+│                         no-permanent-delete guard, exact-item restore,
+│                         reveal in Explorer, open with default app.
+├── app/    (dupapp)      Tauri 2 shell: commands, events, thumbnail
+│                         protocol, state, window. Thin glue only; it
+│                         implements dupcore's `Fingerprinter` with dupimg
+│                         and holds the end-to-end test (images → groups).
+├── ui/                   static frontend (no build step), plus a mock
+│                         backend so it runs in a plain browser.
+├── probe/                throwaway probes against real OS/library behaviour
+├── docs/                 DESIGN.md, IPC.md
+└── build.bat             one-command release build → dist\DuplicateImageFinderV2.exe
+```
+
+House conventions from `..\CLAUDE.md` apply: logic lives in the GUI-free
+crate and is what the tests cover; every fast path has a brute-force
+cross-check test; deletion only ever goes to the Recycle Bin, with Undo;
+the cache degrades silently to a no-op; settings are parsed field by field
+and written atomically; probe unverified OS/library behaviour before
+relying on it.
+
+## 2. Discovery (`core::discover`)
+
+1. Roots: make each folder absolute; skip ones that do not exist or are not
+   directories (report each as a scan error). Canonicalise once per root
+   (`dunce::canonicalize`, no `\\?\` prefix in anything shown or stored).
+   Drop exact duplicate roots, and, when recursive, roots nested inside
+   another root. No per-file `realpath` (V1 did one per file).
+2. Walk with `walkdir`, `follow_links(false)` (junctions and symlinks are
+   not followed, so loops are impossible). Always skip directories named
+   `$RECYCLE.BIN` and `System Volume Information` (case-insensitive). V1
+   walked into `$RECYCLE.BIN` when a drive root was scanned, so files the
+   user had already deleted came back as "duplicates".
+3. Size, mtime and attributes come from the directory entry (on Windows the
+   enumeration data, no extra syscall per file). mtime is kept in ns since
+   the Unix epoch.
+4. Cloud placeholders: a file with `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`
+   (0x400000), `FILE_ATTRIBUTE_RECALL_ON_OPEN` (0x40000) or
+   `FILE_ATTRIBUTE_OFFLINE` (0x1000) is skipped and counted as
+   "online-only". Reading it would make OneDrive download it. V1 read them.
+5. Extensions (case-insensitive):
+   - native decoders: jpg jpeg jpe jfif png apng gif bmp dib tif tiff webp
+     tga ppm pgm pbm pnm ico qoi
+   - WIC fallback (decodes only when a Windows codec is installed): heic
+     heif hif avif jxl jxr wdp hdp dng cr2 cr3 nef nrw arw srf sr2 orf rw2
+     raf pef srw x3f erf mrw 3fr rwl iiq
+6. Unreadable directories → scan errors; the walk continues.
+7. Output is sorted by normalised path, so results never depend on walk
+   order or thread count.
+
+## 3. Fingerprint (`dupimg`), `ALGO_VERSION = 2`
+
+The shared shape. dupcore defines `Fingerprint` and dupimg produces the
+same fields in its own struct; the app maps one to the other, so neither
+crate depends on the other:
+
+```rust
+pub struct Fingerprint {
+    pub content_hash: [u8; 32],   // BLAKE3-256 of the file bytes
+    pub decodable: bool,
+    pub width: u32,               // full resolution, after EXIF orientation; 0 if !decodable
+    pub height: u32,
+    pub format: String,           // "JPEG", "PNG", "HEIC", …; extension upper-cased if !decodable
+    pub dhash: u64,               // == variants[0].0
+    pub phash: u64,               // == variants[0].1
+    pub colour: [u8; 48],         // 4×4 grid, row-major, RGB per cell, oriented
+    pub variants: [(u64, u64); 8],// (dhash, phash) of Tₖ(base), k = 0..7
+}
+```
+
+Transforms, as pixel maps on an N×N grid (N = 32 for the base, 4 for the
+colour grid), output (x, y) ← input:
+T₀ none (x, y) · T₁ rot90 clockwise (y, N−1−x) · T₂ rot180 (N−1−x, N−1−y) ·
+T₃ rot270 clockwise (N−1−y, x) · T₄ flipH (N−1−x, y) · T₅ flipV (x, N−1−y) ·
+T₆ transpose (y, x) · T₇ transverse (N−1−y, N−1−x).
+T₁ and T₃ are each other's inverse; the others are self-inverse.
+
+Per file:
+
+Each file is read **once** into memory (`std::fs::read`). Files over 512 MB
+are hashed by streaming and decoded from the path instead. From the bytes:
+
+1. **Content hash**: BLAKE3-256 of all bytes, computed for every file read
+   (cheap next to decoding; V1 re-read the file a second time for MD5).
+   Byte-identical files share it. This works even when decoding fails.
+2. **Decode** with one size rule for every path (S = `DECODE_MIN_SIDE` =
+   256): a decoder that can scale while decoding picks the smallest DCT
+   scale (1/8, 1/4, 1/2) whose shortest side is still ≥ S; every other
+   decoder decodes at full size. JPEG goes to WIC's JPEG codec first
+   (`IWICBitmapSourceTransform::CopyPixels` at the codec's own scale; a WIC
+   scale counts only within ±1 px of the request), then `jpeg-decoder`
+   with IDCT scaling, then the `image` crate (CMYK, 16-bit). Other native
+   formats use the `image` crate; anything else, or a native failure, goes
+   to WIC (MTA COM and one factory per worker thread, kept for the
+   thread's life; the codec's preview for RAW). Every decode runs inside
+   `catch_unwind`; a panic is a per-file error, never a crash. Measured
+   (12 MP JPEGs, 16 threads): WIC at S = 256 is 211–329 files/s against
+   34–132 for `jpeg-decoder` and 50–86 for a full decode, and every
+   candidate stayed within 4 bits on the test pairs. Over 500 12 MP JPEGs
+   plus 50 PNGs, the first scan runs at 1.03× V1 (360 vs 350 files/s,
+   medians of 3) while computing 8 variants, a colour grid and BLAKE3; the
+   decode is about 80 % of the time per file.
+3. **Orientation**: read EXIF orientation (`kamadak-exif`, from the bytes;
+   JPEG, TIFF, PNG, WebP) and apply it. The HEIF family (HEIC, HEIF, AVIF)
+   is the exception: WIC's decoder applies the container's `irot`/`imir`
+   itself, and MIAF says EXIF orientation is then ignored, so applying it
+   would rotate twice (a test writes orientation 6 through WIC's HEIF
+   encoder and checks one rotation). Width/height are reported after
+   orientation, at the file's full resolution (from the header, not the
+   scaled decode).
+4. **Grey base**: luma Y = (299 R + 587 G + 114 B) / 1000 (alpha composited
+   over mid grey 128 first), resized with a properly antialiased filter to
+   32×32, ignoring aspect ratio. Same resampler for every file.
+5. **pHash**: orthonormal 2-D DCT-II of the 32×32 base; take the top-left
+   8×8 block (row = vertical frequency), threshold each of the 64 values
+   against their median, bit = value > median, row-major, MSB first → u64.
+6. **dHash**: resize the 32×32 base to 9 wide × 8 high (antialiased);
+   bit(r, c) = px[r][c+1] > px[r][c], row-major, MSB first → u64.
+7. **Colour signature**: the oriented RGB image (alpha over mid grey) area-
+   averaged to a 4×4 grid → 48 bytes.
+8. **Dihedral variants**: for each of the 8 transforms T₀..T₇ of the square
+   (T₀ identity, then rot90, rot180, rot270, flipH, flipV, transpose,
+   transverse), compute dHash and pHash of T(base). Stored always (128
+   bytes), so toggling "rotated/mirrored copies" never forces a rehash. The
+   colour grid transform is applied on the fly when comparing.
+9. Undecodable but readable files keep their content hash, size and mtime,
+   with `decodable = false`: they still form exact-copy groups (shown with a
+   placeholder), and never enter the near-duplicate search. V1 dropped
+   them, so two copies of the same HEIC were never found.
+
+Any change to steps 2-8 that alters output bumps `ALGO_VERSION` (the cache
+rejects rows from another version).
+
+## 4. Similarity
+
+- `max_dist = round(64 × (1 − min_match / 100))`, `min_match` 70..100.
+- `pass(a, b)` ⇔ `ham(a.dhash, b.dhash) ≤ max_dist` **and**
+  `ham(a.phash, b.phash) ≤ max_dist` **and**
+  `colour_dist(a, b) ≤ colour_tol(min_match)`.
+  The dual-hash gate is V1's core idea and stays: dHash alone collides on
+  flat images, pHash alone misses fine texture. The colour gate is new: V1
+  hashed greyscale only, so recoloured graphics (the same icon in red and
+  in blue) and flat images of different colours (black vs white) matched.
+- `colour_dist` = mean over the 16 cells of max(|ΔR|, |ΔG|, |ΔB|) / 255.
+  `colour_tol(m) = clamp(0.03 + (100 − m) × 0.002, 0.03, 0.09)` (0.05 at
+  90 %), calibrated by the probe in section 11. Measured: true duplicates
+  ≤ 0.0181 (±3 % brightness), re-encodes and downscales ≤ 0.0025, a
+  greyscale copy 0.1025–0.1127, red vs dark red 0.1051, red vs blue/green
+  0.2865. So at every `m` the duplicates pass and the greyscale copy and
+  recolours fail. (The first guess, 0.04 + 0.008/pt up to 0.28, let a
+  greyscale copy through below 92 %.)
+- With transforms on: `dist(a, b) = min over k` of both directions,
+  `cmp(Tₖ(a), b)` and `cmp(Tₖ(b), a)` (Tₖ(a) = a's `variants[k]` hashes
+  and a's colour grid mapped by Tₖ), so the relation is symmetric. The
+  winning k is recorded. A member's `transform` is the T with
+  T(reference) ≈ member (so a match found as Tₖ(member) ≈ reference reports
+  Tₖ⁻¹).
+- `match` (shown to the user) = `100 × (1 − max(dh, ph) / 64)`, i.e. the
+  weaker hash, for the best k, one decimal. Byte-identical files → 100 and
+  `exact = true`.
+
+## 5. Candidate search (`core::index`)
+
+Input: units (section 6) that are decodable. Output: every unit pair
+(i < j) that passes, with its distance and transform. Must be exactly the
+set that brute force finds.
+
+- **Brute force**: parallel (rayon) over i, inner loop j > i, cheap dHash
+  popcount first, then pHash, then colour. With transforms, test all k in
+  both directions.
+- **Multi-index hashing (MIH)**: split the 64-bit dHash into `max_dist + 1`
+  disjoint segments. By pigeonhole, any pair within `max_dist` agrees
+  exactly on at least one segment. Bucket all canonical dHashes per
+  segment; for every unit and every variant k (only k = 0 when transforms
+  are off), look up its segments' buckets; collect candidate pairs
+  normalised to (min, max), sort, dedup, then run the full test in
+  parallel.
+- Choice, by a cost model fitted to measurements (the first rule, "MIH
+  unless Σbucket² > n²/2", picked MIH at 90 % with transforms on, where it
+  was 5× slower than brute force). In units of one brute pair test:
+  `brute = n(n−1)/2 × V_b` and `MIH = 60 × S × V_m`, with
+  S = Σ over segments, Σ over buckets, of size²; V_b = 1 (transforms off)
+  or 4.3 (on), and V_m = 1 or 15. MIH runs only when it is cheaper. Two
+  guards skip the bucket build: n < 2,000, or a segment under 8 bits
+  (≤ 87 % match). All constants are injectable, so tests can force either
+  path at any n. Measured at n = 200,000 (search only):
+
+  | min match | transforms | brute | MIH | chosen |
+  |---|---|---|---|---|
+  | 90 | off | 3.3 s | 4.3 s | brute |
+  | 90 | on | 13.4 s | 63 s | brute |
+  | 95 | off / on | 2.8 / 10.3 s | 0.22 / 1.1 s | MIH |
+  | 98 | off / on | 2.3 / 10.6 s | 0.20 / 0.18 s | MIH |
+  | 100 | off / on | 2.5 / 12.2 s | 0.03 / 0.26 s | MIH |
+
+  At n = 600,000, 95 %, transforms off: brute 96 s, MIH 0.9 s. Brute force
+  uses POPCNT through runtime dispatch (the baseline x86-64 target lacks
+  it; without it the search was ~4× slower). The model ignores cache
+  effects at large n, which only biases it toward brute force near the
+  crossover.
+- Cancel is polled at least every ~50 ms of work.
+
+## 6. Grouping (`core::group`): clique, not chain
+
+V1 used union-find, which chains: A≈B and B≈C put A and C in one group even
+when A and C are not alike. Auto-select could then delete C as a "duplicate"
+of a kept A it does not resemble, and the shown match could sit below the
+threshold. V2 builds groups in which **every pair** passes:
+
+1. **Units**: files with the same content hash form an exact set.
+   Decodable files with identical (dHash, pHash, colour signature) are
+   merged into one unit (all distances 0, so the clique property holds).
+   Undecodable files are units by content hash only.
+2. Rank units by their best file: resolution desc, file size desc, path
+   asc.
+3. Greedy complete linkage: walk units in rank order; skip assigned ones.
+   Start group G = {u}. Take u's unassigned neighbours sorted by (distance
+   asc, rank asc); add a candidate only if it is a neighbour of **every**
+   unit already in G. Mark G's units assigned. Emit G if it holds ≥ 2
+   files.
+4. **Reference** = the best-ranked file of u (u outranks everything still
+   unassigned). Members: reference first, then match desc, resolution
+   desc, size desc, path asc.
+5. Each member's `match`/`exact`/`transform` is relative to the reference.
+   Same unit as the reference → match 100 (exact if same content hash).
+6. Deterministic: shuffled input order and any thread count give identical
+   groups (test this).
+
+A chain A≈B≈C with A≉C now gives {A, B}, and C stays out unless it has an
+unassigned neighbour of its own. That is intended: nothing in a group is
+ever unlike its kept copy. Grouping by transitive similarity is a listed
+limitation, not an option.
+
+## 7. Auto-select (`core::select`)
+
+Rules (the UI says "Keep …"): `highestResolution` (default),
+`lowestResolution`, `largestFile`, `smallestFile`, `newest`, `oldest`,
+`preferFolder` (keep a file inside a chosen folder, case-insensitive prefix
+on a path-separator boundary; best by member order among those; if none is
+in the folder, fall back to member order). Per group, among the members
+still present (not deleted): keep exactly one, return all the others.
+Ties → earlier member order. Groups with < 2 present members return
+nothing.
+
+## 8. Windows shell (`dupshell`)
+
+- **Recycle, never delete.** Use `IFileOperation` (on a dedicated STA
+  thread) with an `IFileOperationProgressSink`. In `PreDeleteItem`, an item
+  whose flags lack `TSF_DELETE_RECYCLE_IF_POSSIBLE` would be deleted
+  permanently (no Recycle Bin on that drive, for example a network share or
+  many USB sticks, or the file is too big for the bin): refuse it and
+  report it as refused, file untouched. **The probe proved that the flag
+  check covers the no-bin case only** (UNC: 0x202). A file larger than
+  the bin's maximum size still gets 0x282, and the shell then deletes it
+  permanently without asking (probe case 7, a sparse file on C:). So a
+  pre-check also refuses, per volume: every file when the volume's
+  `NukeOnDelete` is 1, and any file whose size is at least 90 % of the
+  volume's `MaxCapacity`
+  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{GUID}`,
+  in MB). If that value cannot be read, the limit is 1 GiB. Both checks
+  stay. V1 used Send2Trash with
+  `FOF_NOCONFIRMATION`, which in exactly those cases deletes permanently
+  without asking. Probe the refusal on a `\\localhost\C$\…` path, and probe
+  how returning a failure from `PreDeleteItem` affects the other items in
+  the same operation; design the batching around what the probe shows.
+- In `PostDeleteItem`, record the recycled item's identity (the `$R…` path
+  of `psiNewlyCreated`), with the original path and size. Undo uses that
+  exact item.
+- **Restore** the exact recorded items. If something already exists at the
+  original path, do not overwrite: report a conflict. No dialogs ever
+  (`FOF_NOERRORUI | FOF_NOCONFIRMATION | FOF_SILENT`, and never a
+  confirmation that could appear). The Recycle Bin must show no ghost entry
+  afterwards (the `$I` file goes with it). V1 matched by original path
+  only, so an older recycled file with the same path was restored as well.
+- **Reveal**: `SHOpenFolderAndSelectItems`; fallback `explorer.exe` with a
+  raw command line `/select,"<path>"`, built by a pure function pinned by a
+  unit test (the house bug: quoting the whole argument opens Documents).
+- **Open**: `ShellExecuteExW` "open".
+- Undo history: a stack of batches, cleared when a new scan completes (a
+  cancelled or failed scan keeps it, with the previous result).
+- Windows itself evicts the oldest Recycle Bin items when the bin is full,
+  so a large delete can push out an older undo batch; its restore then
+  reports "not in the Recycle Bin". That is a limitation, not a bug.
+
+## 9. Fingerprint cache (`core::cache`)
+
+SQLite (`rusqlite`, bundled), WAL, at
+`%LOCALAPPDATA%\DuplicateImageFinderV2\fingerprints.sqlite3`.
+
+- Key: the normalised path (absolute, no `\\?\`, lower-cased). Paths that
+  are not valid Unicode are never cached.
+- Columns: key, size, mtime_ns, algo_version, width, height, format,
+  decodable, content_hash (32 B), dhash, phash (i64 bit casts), colour
+  (48 B), variants (128 B), used_at.
+- A hit requires equal size, mtime_ns and algo_version.
+- Lookups are batched (or a temp-table join); writes go through one writer
+  thread in transactions of ~1,000 rows, so a cancelled scan keeps what it
+  hashed.
+- Hits refresh `used_at` in batches. V1 never did (`touch()` was never
+  called), so pruning evicted the rows that were used most.
+- Prune after each scan: rows unused for 180 days; cap 1,000,000 rows.
+- Clear: `DELETE`, then `VACUUM` outside any transaction.
+- Any failure → behave as "no cache". A file that SQLite reports as
+  corrupt or not a database is renamed to `*.corrupt` and recreated.
+
+## 10. Thumbnails (`dupimg::thumbs`)
+
+`render(path, box_px)` decodes with the same scaled decode and orientation
+as section 3, fits the image inside box×box (antialiased), and encodes JPEG
+q85, or PNG when the image has real transparency. The box snaps up to a
+bucket: 160, 256, 384, 512, 768, 1024, 1600, 2560. The app keeps an LRU of
+encoded thumbnails, byte-budgeted at 192 MB, keyed by (file id, bucket),
+and renders on its own small thread pool so the UI stays responsive.
+Undecodable files → an error the app maps to HTTP 415.
+
+## 11. Probes and benchmarks (`probe/`)
+
+- Colour-gate calibration: at the default 90 %, a JPEG re-encode at q40, a
+  25 % downscale, PNG↔JPEG conversion and ±3 % brightness must pass. A
+  greyscale copy of a colour photo, the same icon recoloured, black vs
+  white flat images and an inverted image must fail. Record the numbers.
+- JPEG decode: compare the scaled-IDCT decoder against a full decode, for
+  speed (files/s) and hash drift (Hamming distance) on 12-24 MP JPEGs.
+- Throughput: a cold scan and a cached rescan of a generated set (≥ 500
+  JPEGs at 4000×3000 plus PNGs), reporting files/s. If V1's venv exists,
+  run V1's engine on the same set for a comparison. This is read-only and
+  only uses generated folders.
+- Grouping: 200,000 synthetic fingerprints at 90 % and at 80 %, with time
+  for search plus grouping.
+- Shell: recycle and restore of probe-created temp files, the UNC refusal,
+  and the restore conflict. Leave nothing behind in the Recycle Bin.
+
+## 12. Settings (`core::settings`)
+
+`%LOCALAPPDATA%\DuplicateImageFinderV2\settings.json`, parsed from a
+`serde_json::Value` field by field: a missing, wrong-typed or out-of-range
+field keeps its default; the rest of the file is still used. Written as
+`settings.json.tmp`, then renamed over the original. Fields and defaults
+are in IPC.md (`Settings`). The folder list is deliberately **not** saved
+(V1's choice, kept). Window size and position are saved by Tauri's
+window-state plugin.

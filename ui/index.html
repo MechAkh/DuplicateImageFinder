@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Duplicate Image Finder</title>
+  <link rel="icon" href="assets/app-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="side" aria-label="Scan setup">
+      <header class="brand">
+        <img class="brand-mark" src="assets/app-icon.svg" alt="" width="22" height="22">
+        <h1 class="brand-name">Duplicate Image Finder</h1>
+        <button class="icon-btn" id="settingsBtn" type="button" aria-label="Settings" aria-haspopup="dialog" title="Settings"></button>
+      </header>
+
+      <section class="side-sec folders-sec" aria-labelledby="foldersTitle">
+        <div class="sec-head">
+          <h2 id="foldersTitle">Folders</h2>
+          <span class="sec-count" id="folderCount"></span>
+        </div>
+        <ul class="folder-list" id="folderList" aria-label="Folders to scan"></ul>
+        <div class="folder-drop" id="folderEmpty">
+          <p>Drag folders here from Explorer</p>
+        </div>
+        <button class="btn btn-block" id="addFoldersBtn" type="button"></button>
+      </section>
+
+      <section class="side-sec options-sec" aria-labelledby="optionsTitle">
+        <div class="sec-head"><h2 id="optionsTitle">Options</h2></div>
+        <label class="check"><input type="checkbox" id="optRecursive"><span class="box" aria-hidden="true"></span><span>Include subfolders</span></label>
+        <div class="match">
+          <div class="match-top">
+            <label for="optMinMatch">Minimum match</label>
+            <output id="minMatchValue" for="optMinMatch">90 %</output>
+          </div>
+          <input type="range" id="optMinMatch" min="70" max="100" step="1" value="90" aria-describedby="minMatchHint">
+          <p class="hint" id="minMatchHint"></p>
+        </div>
+        <label class="check"><input type="checkbox" id="optTransforms"><span class="box" aria-hidden="true"></span><span>Also match rotated or mirrored copies</span></label>
+        <label class="check"><input type="checkbox" id="optCache"><span class="box" aria-hidden="true"></span><span>Reuse cached fingerprints</span></label>
+      </section>
+
+      <div class="scan-area">
+        <button class="btn btn-primary btn-scan" id="scanBtn" type="button">Scan</button>
+        <p class="hint" id="scanHint"></p>
+      </div>
+    </aside>
+
+    <main class="main" id="main">
+      <!-- No folders yet / ready to scan -->
+      <section class="view view-start" id="viewStart" hidden>
+        <div class="start-target" id="startTarget">
+          <div class="start-stack" aria-hidden="true"><span></span><span></span><span></span></div>
+          <h2 id="startTitle">Add the folders to search</h2>
+          <p id="startText">Drag folders here from Explorer, or choose them. Duplicates are found inside each folder and across all of them.</p>
+          <div class="start-actions" id="startActions"></div>
+        </div>
+      </section>
+
+      <!-- Scanning -->
+      <section class="view view-scan" id="viewScan" hidden aria-live="polite">
+        <div class="scan-card">
+          <ol class="phases" id="phases" aria-label="Scan steps">
+            <li data-phase="discovering">Finding images</li>
+            <li data-phase="fingerprinting">Fingerprinting</li>
+            <li data-phase="comparing">Comparing</li>
+            <li data-phase="grouping">Grouping</li>
+          </ol>
+          <div class="scan-figure">
+            <span class="scan-done" id="scanDone">0</span>
+            <span class="scan-total" id="scanTotal"></span>
+          </div>
+          <div class="bar" id="scanBar" role="progressbar" aria-label="Scan progress"><div class="bar-fill" id="scanBarFill"></div></div>
+          <dl class="scan-stats">
+            <div><dt>Speed</dt><dd id="scanRate">–</dd></div>
+            <div><dt>Time left</dt><dd id="scanEta">–</dd></div>
+            <div><dt>From cache</dt><dd id="scanCached">0</dd></div>
+            <div><dt>Unreadable</dt><dd id="scanFailed">0</dd></div>
+            <div><dt>Online-only, skipped</dt><dd id="scanSkipped">0</dd></div>
+          </dl>
+          <p class="scan-current" id="scanCurrent" title=""></p>
+        </div>
+      </section>
+
+      <!-- Message states: no duplicates, cancelled, failed -->
+      <section class="view view-msg" id="viewMsg" hidden>
+        <div class="msg-card" id="msgCard"></div>
+      </section>
+
+      <!-- Results -->
+      <section class="view view-results" id="viewResults" hidden>
+        <header class="res-head">
+          <div class="res-summary" id="resSummary"></div>
+          <div class="res-tools">
+            <label class="field field-sort">
+              <span class="sr-only">Sort groups</span>
+              <select id="sortSelect">
+                <option value="reclaimable">Most space first</option>
+                <option value="count">Most files first</option>
+                <option value="match">Closest match first</option>
+                <option value="path">By folder path</option>
+              </select>
+            </label>
+            <label class="field field-filter">
+              <span class="sr-only">Filter by path</span>
+              <input type="search" id="filterInput" placeholder="Filter by path" autocomplete="off" spellcheck="false">
+            </label>
+            <div class="auto">
+              <label class="field field-keep">
+                <span class="keep-label">Keep</span>
+                <select id="keepRule" aria-label="Which copy to keep in each group"></select>
+              </label>
+              <button class="btn" id="autoBtn" type="button">Auto-select</button>
+            </div>
+          </div>
+        </header>
+        <div class="res-scroll" id="resScroll" tabindex="-1" role="grid" aria-label="Duplicate groups">
+          <div class="res-spacer" id="resSpacer"></div>
+          <p class="res-nomatch" id="resNoMatch" hidden>No group has a file whose path contains that text.</p>
+        </div>
+        <footer class="sel-bar" id="selBar">
+          <p class="sel-text" id="selText"></p>
+          <div class="sel-actions">
+            <button class="btn btn-ghost" id="clearSelBtn" type="button">Clear selection</button>
+            <button class="btn" id="undoBtn" type="button" hidden></button>
+            <button class="btn btn-danger" id="deleteBtn" type="button"></button>
+          </div>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <div class="drop-overlay" id="dropOverlay" hidden>
+    <div class="drop-box"><p>Drop to add these folders</p><span>A dropped file adds the folder it is in.</span></div>
+  </div>
+
+  <div class="viewer" id="viewer" hidden role="dialog" aria-modal="true" aria-label="Image viewer"></div>
+  <div class="scrim" id="scrim" hidden></div>
+  <div class="dialog-host" id="dialogHost"></div>
+  <div class="menu" id="menu" role="menu" hidden></div>
+  <div class="popover" id="settingsPop" role="dialog" aria-label="Settings" hidden></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>
