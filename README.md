@@ -35,12 +35,12 @@ standalone Windows `.exe` (Windows 10/11, x64), version 2.0.0.
 
 ### Option A: download the `.exe`
 
-When a release exists, download `DuplicateImageFinderV2.exe` from the
-Releases page of this repository. No release is published yet; until
-then, use Option B.
+Download `DuplicateImageFinderV2.exe` from the
+[latest release](https://github.com/MechAkh/DuplicateImageFinderV2/releases/latest).
 
 The exe is a single file. Put it anywhere and double-click it. It needs no
-installer and no admin rights.
+installer and no admin rights. The exe is unsigned, so SmartScreen may warn
+about an unknown publisher: choose **More info**, then **Run anyway**.
 
 The app needs the **Microsoft Edge WebView2 Runtime**. Windows 11 includes
 it. On Windows 10 you may need to install it from Microsoft first.
