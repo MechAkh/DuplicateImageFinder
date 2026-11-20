@@ -6,9 +6,35 @@ to the **Recycle Bin**. Nothing is ever deleted permanently, and Undo puts
 the files back where they were.
 
 V2 is a rewrite of the Python/Tk app in Rust and Tauri 2. It is one
-standalone Windows `.exe` (Windows 10/11, x64), version 2.0.0.
+standalone Windows `.exe` (Windows 10/11, x64), version 2.1.0.
 
 ![Results view, dark theme, two duplicate groups](docs/screenshot.png)
+
+---
+
+## What's new in 2.1.0
+
+The app now shares its UI with Duplicate Video Finder V2. The matching, the
+Recycle Bin handling and the backend did not change.
+
+- **A new look.** The layout, controls and type of the video finder, with a
+  teal accent. A new icon: two overlapping cards, the front one teal, with a
+  photo glyph.
+- **Everything in the sidebar.** Folders, Options (with the cache size and
+  **Clear**), the theme at the foot and the **Scan** button. The Settings
+  pop-up is gone.
+- **Toolbar.** A summary line, a path filter, the sort order (now with
+  **Lowest match**, which lists the loosest groups first) and a **tile
+  size** slider.
+- **Action bar.** **Keep** rule and **Auto-select**, **Select all**,
+  **Clear**, **Undo** and **Delete**. Files that are refused or fail are
+  listed with their reasons.
+- **Tiles.** Each image is fitted in a 4:3 frame, with chips for Best,
+  Exact copy, Similar N % and the turn of a rotated or mirrored copy.
+- **Viewer.** A copy opens side by side with the best copy;
+  <kbd>C</kbd> toggles the compare.
+- **Context menu and keys.** More keyboard moves in the contact sheet
+  (rows, groups, pages), and **Tick**/**Untick** in the menu.
 
 ---
 
@@ -89,65 +115,82 @@ dist\DuplicateImageFinderV2.exe
 
 ### 1. Choose folders
 
-Click **Add folders…**, or drag folders or files from Explorer onto the
+The sidebar on the left holds the folders, the options, the theme and the
+**Scan** button. Its top shows the app name and version.
+
+Click **Add folders**, or drag folders or files from Explorer onto the
 window. A dropped file adds the folder that holds it. To remove a folder
-from the list, select it and press <kbd>Delete</kbd> or
-<kbd>Backspace</kbd>. The folder list is not saved between launches.
+from the list, select it and click **Remove**, or press <kbd>Delete</kbd>
+or <kbd>Backspace</kbd>. The folder list is not saved between launches.
 
 Options:
 
 - **Include subfolders**: scan the folders recursively.
-- **Minimum match**: a slider from 70 % to 100 % (default 90 %). A one-line
-  hint says what each level finds.
-- **Also match rotated or mirrored copies**: off by default.
-- **Reuse cached fingerprints**: on by default. See
+- **Use cache**: on by default. The line shows the number of files in the
+  cache and its size; **Clear** empties it. See
   [Scan cache and settings](#scan-cache-and-settings).
+- **Also match rotated or mirrored copies**: off by default.
+- **Min match**: a slider from 70 % to 100 % (default 90 %). A one-line
+  hint says what each level finds. It applies to the next scan: when the
+  results shown used another level, the hint says so.
 
-Click **Scan**. The progress shows the phase (discovering, fingerprinting,
-comparing, grouping), the counts, the rate and the time left. **Cancel**
-stops the scan and keeps the previous results.
+The theme (**Dark**, **Light** or **System**) is at the foot of the
+sidebar, above **Scan**.
 
-Files the scan cannot read are listed under **Unreadable files**, with the
-reason.
+Click **Scan**. The progress shows the phase (finding images,
+fingerprinting, comparing, grouping), the counts, the speed, the files from
+the cache and the time left. During a scan the button becomes **Cancel
+scan**. A cancelled scan keeps the previous results and says so in a short
+notice. A failed scan keeps them too and shows the error.
+
+Files the scan cannot read are counted under **Unreadable files**, with
+**Show list** for the paths and reasons.
 
 ### 2. Review results
 
-A summary line shows the reclaimable space, the number of groups and
-duplicates, the number of images scanned, and the scan time.
+The toolbar above the groups shows a summary: the number of groups, the
+duplicates and the reclaimable space. When files could not be read, an
+**N unreadable files** link opens their list. Online-only cloud files that
+were skipped are counted too.
 
-- **Sort**: Most space first, Most files first, Closest match first, By
-  folder path.
 - **Filter by path**: type in the box (<kbd>Ctrl</kbd>+<kbd>F</kbd>);
   <kbd>Esc</kbd> clears it.
+- **Sort**: Most space, Most files, Lowest match (the loosest groups
+  first), Path.
+- **Tile size**: a slider for the tile width, 120 to 360 px. It is saved
+  with the settings.
 
 Each group is a card. Its images wrap into rows, like a contact sheet; a
 large group is read by scrolling down, never sideways. The best copy is
-first and has a **Best** badge. The other copies show **Exact** (the bytes
-are identical) or the match percentage. A rotated or mirrored copy says how
-it is turned. Each tile shows the file name, folder, resolution, size and
-date.
+first and has a **Best** chip. The other copies show **Exact copy** (with
+an "=" mark; the bytes are identical) or **Similar N %**. A rotated or
+mirrored copy has a chip that says how it is turned. Each image is fitted
+in a 4:3 frame; the caption shows the file name, folder, size, date,
+resolution and format. A file that cannot be decoded shows a placeholder
+with its format name.
 
-Right-click a tile (or press the context-menu key, or
-<kbd>Shift</kbd>+<kbd>F10</kbd>) for: **Open**, **Show in Explorer**,
-**Copy path**, **View larger**, **Keep this one**.
+Click a tile to focus it. Right-click a tile (or press the context-menu
+key, or <kbd>Shift</kbd>+<kbd>F10</kbd>) for: **View larger**, **Open**,
+**Show in Explorer**, **Copy path**, **Keep this one**, **Tick** or
+**Untick**.
 
-**View larger** (or <kbd>Enter</kbd>) opens the viewer with a large image.
-<kbd>Left</kbd> and <kbd>Right</kbd> step through the group, <kbd>Space</kbd>
-marks the image, <kbd>C</kbd> toggles a side-by-side compare with the best
-copy, and <kbd>Esc</kbd> closes the viewer.
+**View larger**, <kbd>Enter</kbd> or a double-click opens the large viewer.
+For a copy that is not the best one, it opens side by side with the best
+copy; <kbd>C</kbd> toggles the compare. <kbd>Left</kbd> and
+<kbd>Right</kbd> step through the group, <kbd>Space</kbd> ticks the image,
+and <kbd>Esc</kbd> closes the viewer.
 
 ### 3. Select what to delete
 
-Tick the box on a tile, or press <kbd>Space</kbd> on the focused tile. The
-arrow keys, <kbd>Home</kbd> and <kbd>End</kbd> move the focus.
+Tick the box on a tile, or press <kbd>Space</kbd> on the focused tile.
 
-Per group:
+Per group, in the group header:
 
-- **Keep best only** marks every copy except the best one.
-- **Clear** removes the marks of that group.
+- **Keep best only** ticks every copy except the best one.
+- **Clear** removes the ticks of that group.
 
-For all groups, choose a **Keep** rule and click **Auto-select**. It marks
-every copy except one keeper per group:
+For all groups, use the action bar: choose a rule under **Keep:** and click
+**Auto-select**. It ticks every copy except one keeper per group:
 
 | Keep rule           | Keeps in each group                      |
 |---------------------|------------------------------------------|
@@ -161,10 +204,17 @@ every copy except one keeper per group:
 
 Auto-select always keeps one file per group.
 
+The action bar also has **Select all** (every copy except the first of each
+group), **Clear** (all ticks) and the selection summary (the number of
+ticked files and their size).
+
 ### 4. Delete and undo
 
-**Delete to Recycle Bin** (or the <kbd>Delete</kbd> key) moves the marked
-files to the Recycle Bin. There is no permanent delete in the app.
+**Delete** in the action bar (or the <kbd>Delete</kbd> key) moves the
+ticked files to the Recycle Bin, after a confirmation. There is no
+permanent delete in the app. While a large delete runs, the button shows
+that it is busy. Files that are refused or fail stay in place and ticked,
+and the notice lists each one with its reason.
 
 **Undo** (<kbd>Ctrl</kbd>+<kbd>Z</kbd>, or the Undo button) puts the last
 batch back in its original place. You can undo several batches, one after
@@ -183,22 +233,41 @@ A file that changed (size or modified time) since the scan is refused too.
 
 ### Keyboard
 
+In the contact sheet:
+
 | Key                                   | Action                                        |
 |---------------------------------------|-----------------------------------------------|
-| <kbd>Delete</kbd> / <kbd>Backspace</kbd> | Remove the selected folder from the list   |
-| <kbd>Ctrl</kbd>+<kbd>F</kbd>           | Filter by path                                |
-| <kbd>Esc</kbd>                        | Clear the filter; close the viewer            |
-| Arrow keys, <kbd>Home</kbd>, <kbd>End</kbd> | Move between tiles                      |
-| <kbd>Space</kbd>                      | Mark or unmark the focused tile               |
-| <kbd>Enter</kbd>                      | View larger                                   |
+| Arrow keys                            | Move between tiles; across rows and into the next or previous group |
+| <kbd>Home</kbd> / <kbd>End</kbd>       | First / last tile of the group                |
+| <kbd>PageUp</kbd> / <kbd>PageDown</kbd> | Previous / next group                       |
+| <kbd>Ctrl</kbd>+<kbd>Home</kbd> / <kbd>Ctrl</kbd>+<kbd>End</kbd> | First / last tile of all groups |
+| <kbd>Space</kbd>                      | Tick or untick the focused tile               |
+| <kbd>Enter</kbd>                      | Open the large viewer                         |
 | Context-menu key, <kbd>Shift</kbd>+<kbd>F10</kbd> | Tile menu                         |
-| <kbd>Delete</kbd>                     | Delete the marked files to the Recycle Bin    |
-| <kbd>Ctrl</kbd>+<kbd>Z</kbd>           | Undo the last delete                          |
-| <kbd>Left</kbd> / <kbd>Right</kbd> (viewer) | Previous / next image in the group      |
-| <kbd>C</kbd> (viewer)                 | Toggle side-by-side compare with the best copy |
+
+Anywhere in the window:
+
+| Key                                   | Action                                        |
+|---------------------------------------|-----------------------------------------------|
+| <kbd>Ctrl</kbd>+<kbd>F</kbd>           | Jump to the path filter                       |
+| <kbd>Esc</kbd> (in the filter)         | Clear the filter                              |
+| <kbd>Delete</kbd>                     | Delete the ticked files to the Recycle Bin (not in a text field or the folder list) |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd>           | Undo the last delete (not in a text field)    |
+| <kbd>Delete</kbd> / <kbd>Backspace</kbd> (folder list) | Remove the selected folder   |
+
+In the viewer:
+
+| Key                                   | Action                                        |
+|---------------------------------------|-----------------------------------------------|
+| <kbd>Left</kbd> / <kbd>Right</kbd>     | Previous / next image in the group            |
+| <kbd>Space</kbd>                      | Tick or untick the image                      |
+| <kbd>C</kbd>                          | Toggle the side-by-side compare with the best copy |
+| <kbd>Esc</kbd>                        | Close the viewer                              |
 
 ### Other behaviour
 
+- A cancelled scan keeps the previous results (a short notice says that
+  nothing was changed). A failed scan keeps them too and shows the error.
 - Only one copy of the app runs. A second launch brings the open window to
   the front.
 - The window size, position and maximised state are remembered.
@@ -274,14 +343,13 @@ rescan fingerprints only the files that changed. If the cache is broken,
 the app ignores it and scans without it. A change to the fingerprint
 algorithm (`ALGO_VERSION`, now 2) makes the old rows invalid.
 
-To scan without the cache, untick **Reuse cached fingerprints** (the
-choice is saved with the other settings).
+To scan without the cache, untick **Use cache** under Options (the choice
+is saved with the other settings). The same line shows the number of files
+in the cache and its size, and **Clear** empties it.
 
-The **Settings** button at the top of the left panel shows:
-
-- the theme: Dark (default), Light or System;
-- the cache size, with **Clear cache**;
-- the app and data paths.
+The theme, Dark (default), Light or System, is set at the foot of the
+sidebar. The other saved settings are the options, the sort order, the
+Keep rule and the tile size.
 
 ---
 
@@ -354,7 +422,7 @@ These V1 bugs are fixed in V2:
 ## Project layout
 
 ```
-Cargo.toml          workspace: core, img, shell, app (version 2.0.0, edition 2024)
+Cargo.toml          workspace: core, img, shell, app (version 2.1.0, edition 2024)
 build.bat           release build → dist\DuplicateImageFinderV2.exe
 core\   dupcore     engine, no GUI: discover, similarity, index (MIH/brute),
                     group, select (auto-select), cache (SQLite), settings, scan
@@ -365,15 +433,18 @@ app\    dupapp      Tauri 2 app: backend.rs (all logic, no Tauri types),
                     main.rs (commands, events, window), thumbproto.rs
                     (thumb:// protocol), fingerprint.rs, paths.rs, args.rs,
                     crash.rs; tests\backend.rs
-ui\                 static frontend: index.html, css\app.css, js\ (main, api,
-                    results, viewer, ui, util, mock), assets\app-icon.svg
+ui\                 static frontend: index.html, css\ (tokens, app),
+                    js\ (api, contextmenu, dialogs, dom, format, grouplist,
+                    keyboard, layout, main, mock, panels, results, sidebar,
+                    state, tile, viewer), assets\app-icon.svg
 docs\               DESIGN.md, IPC.md, screenshot.png
 tools\make_icons\   renders ui\assets\app-icon.svg to app\icons\ (own Cargo.lock)
 probe\              probes and benchmarks
 ```
 
 `docs\DESIGN.md` describes the design and its measurements. `docs\IPC.md`
-is the contract between the UI and the backend.
+is the contract between the UI and the backend. The UI is a port of
+Duplicate Video Finder V2's UI; `ui\js\api.js` adapts `docs\IPC.md` to it.
 
 Probes in `probe\`:
 

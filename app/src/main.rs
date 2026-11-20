@@ -198,11 +198,11 @@ fn create_main_window(app: &tauri::App, window_pos: Option<(i32, i32)>) -> tauri
         .find(|w| w.label == "main")
         .cloned()
         .ok_or_else(|| tauri::Error::WindowNotFound)?;
-    // The page's own background (ui/css/app.css --bg), so no white flash.
+    // The family ground colour (--bg of the app family), so no white flash.
     let background = if theme == dupcore::Theme::Light {
-        Color(0xec, 0xee, 0xf2, 0xff)
+        Color(0xee, 0xf0, 0xf3, 0xff)
     } else {
-        Color(0x1a, 0x1d, 0x23, 0xff)
+        Color(0x0e, 0x10, 0x14, 0xff)
     };
     let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
         .theme(tauri_theme(theme))

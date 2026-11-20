@@ -5,8 +5,9 @@ This file guides Claude Code when working in this repository.
 > Cross-project conventions and machine facts shared with the sibling
 > projects live in the parent folder's `..\CLAUDE.md`, not here. This file
 > covers only what is specific to **this** project: Duplicate Image Finder
-> V2 (Rust + Tauri 2, version 2.0.0). V1 is `..\DuplicateImageFinder`
-> (Python + Tk).
+> V2 (Rust + Tauri 2, version 2.1.0). V1 is `..\DuplicateImageFinder`
+> (Python + Tk). The UI is shared with `..\DuplicateVideoFinderV2` (see
+> "App family").
 
 ## Commands
 
@@ -44,6 +45,11 @@ py -3 -m http.server 5179 --directory ui
 - The smoke test starts the exe with remote debugging on port 9341 at
   `--window-pos=2700,120`, scans generated images, checks groups,
   thumbnails, delete and undo, and saves `probe\out\app_smoke.png`.
+- The smoke test finds the UI by these stable DOM hooks; keep them when the
+  UI changes: `#add-folders`, `#folder-list .folder`, `#scan-btn`,
+  `#panel`, `#glist`, `section.group`, `.tile[data-id]`, `.tile .tick`,
+  `#summary`, `#opt-transforms`, `#opt-threshold`, `#tile-size`,
+  `#delete-btn`, `#undo-btn`, `#viewer`, `#fatal` (the error page).
 - Mock switches in the query string: `?mock=results,large,slow,none,fail,errors,cmderr`
   and `groups=N`. Inside the app the mock loads only with `?mock`; without
   the backend the app shows an error page.
@@ -60,7 +66,7 @@ py -3 -m http.server 5179 --directory ui
 ## Architecture
 
 ```
-Cargo.toml          workspace: core, img, shell, app (version 2.0.0, edition 2024)
+Cargo.toml          workspace: core, img, shell, app (version 2.1.0, edition 2024)
 build.bat           release build → dist\DuplicateImageFinderV2.exe
 core\   dupcore     engine, no GUI: discover, similarity, index (MIH/brute),
                     group, select (auto-select), cache (SQLite), settings, scan
@@ -71,12 +77,18 @@ app\    dupapp      Tauri 2 app: backend.rs (all logic, no Tauri types),
                     main.rs (commands, events, window), thumbproto.rs
                     (thumb:// protocol), fingerprint.rs, paths.rs, args.rs,
                     crash.rs; tests\backend.rs
-ui\                 static frontend: index.html, css\app.css, js\ (main, api,
-                    results, viewer, ui, util, mock), assets\app-icon.svg
+ui\                 static frontend: index.html, css\tokens.css, css\app.css,
+                    js\ (api, contextmenu, dialogs, dom, format, grouplist,
+                    keyboard, layout, main, mock, panels, results, sidebar,
+                    state, tile, viewer), assets\app-icon.svg
 docs\               DESIGN.md, IPC.md, screenshot.png
 tools\make_icons\   renders ui\assets\app-icon.svg to app\icons\ (own Cargo.lock)
 probe\              probes and benchmarks
 ```
+
+- `ui\js\api.js` is the adapter from `docs\IPC.md` to the shared view model
+  of the UI. It keeps the rule that inside the app the mock loads only with
+  `?mock`. `ui.js` and `util.js` of 2.0.0 are gone.
 
 - **dupcore and dupimg do not depend on each other.** dupcore is pure
   logic and is tested with synthetic fingerprints; dupimg handles pixels
@@ -96,6 +108,31 @@ probe\              probes and benchmarks
   codecs), `img_throughput_v1.py` (V2 vs V1 speed, needs V1's `.venv`),
   `core_bench_group\` (search and grouping benchmark), `app_make_images.rs`
   (test images for the smoke test), `app_smoke.py`.
+
+## App family
+
+The two apps share the UI code, the layout and the neutral tokens; only the
+accent, the name, the icon glyph and the media-specific parts differ. A UI
+change in one app is ported to the other in the same piece of work, or
+recorded as a known difference in both CLAUDE.md files.
+
+- The sibling is `..\DuplicateVideoFinderV2`. This app's `ui\` is a port of
+  its `ui\`, with this app's own adapter in `ui\js\api.js` over the
+  unchanged `docs\IPC.md`. The accent here is teal (dark `#5CCBC2`, light
+  `#0A756E`).
+- Files identical in both apps today: `ui\js\state.js`, `format.js`,
+  `contextmenu.js`, `dialogs.js`, `keyboard.js`, `grouplist.js`.
+- Known differences:
+  - `dom.js`: 5 more icons here (image, left, right, compare, equal).
+  - `layout.js`: tile size 120..360, default 200; 4:3 thumbnails here, 16:9
+    there.
+  - `tokens.css`: the accent set only.
+  - `app.css`: an "Image finder only" section appended here (frame,
+    placeholder, Exact mark, turn chip, delete busy state, viewer, fatal
+    page).
+  - The media-specific files: `index.html`, `api.js`, `main.js`,
+    `sidebar.js`, `panels.js`, `results.js`, `tile.js`, `viewer.js`,
+    `mock.js`.
 
 ## Rules that must hold
 

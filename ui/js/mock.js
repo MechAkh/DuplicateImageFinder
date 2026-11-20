@@ -11,6 +11,11 @@
 //   fail      the scan fails with an error message
 //   errors    2,000 listed read errors (errorCount 2,345)
 //   cmderr    pick_folders and clear_cache reject, to show error toasts
+//
+// Every scan with groups also has three fixed demo groups near the top: a
+// rotated and a mirrored copy, a pair of exact copies that cannot be decoded
+// (no thumbnail), and a group with a 415 thumbnail (decodable, but the
+// thumbnail fails). Every scan reports 23 online-only files skipped.
 
 const DEFAULT_SETTINGS = {
   recursive: true, minMatch: 90, matchTransforms: false, useCache: true,
@@ -113,6 +118,7 @@ function generate(scanId, req, nGroups, opts) {
       reclaimable: sizes.reduce((a, b) => a + b, 0) - sizes[0],
     });
   }
+  if (nGroups > 0) demoGroups(r, files, groups, folderPool, req);
   groups.sort((a, b) => b.reclaimable - a.reclaimable || a.id - b.id);
   const errorCount = opts.errors ? 2345 : 17;
   const errors = [];
@@ -128,6 +134,43 @@ function generate(scanId, req, nGroups, opts) {
   };
   return { scanId, folders: [...req.folders], minMatch: req.minMatch, matchTransforms: req.matchTransforms,
     files, groups, summary, errors, errorCount };
+}
+
+// Fixed groups that show the image-specific parts of the UI.
+function demoGroups(r, files, groups, folderPool, req) {
+  const MB = 1048576;
+  const add = (spec) => {
+    const gid = groups.length + 1;
+    const members = spec.map((m, i) => {
+      const id = files.length + 1;
+      const folder = folderPool[(gid * 3 + i * 5) % folderPool.length];
+      files.push({ id, path: `${folder}\\${m.name}`, name: m.name, folder, size: m.size,
+        modified: Date.UTC(2024, 5, 1 + i, 10, 30), width: m.w, height: m.h, format: m.format,
+        decodable: m.decodable !== false, _seed: 900000 + gid, _match: m.match, _thumbFails: !!m.thumbFails });
+      return { fileId: id, reference: i === 0, match: m.match, exact: !!m.exact || i === 0, transform: m.transform || "none" };
+    });
+    const sizes = members.map((mm) => files[mm.fileId - 1].size);
+    groups.push({ id: gid, members, minMatch: Math.min(...members.map((mm) => mm.match)),
+      allExact: members.every((mm) => mm.exact), reclaimable: sizes.reduce((a, b) => a + b, 0) - sizes[0] });
+  };
+  // a turned copy: rotated 90°, and a mirrored one (only when the scan matches them)
+  if (req.matchTransforms) {
+    add([
+      { name: "Lighthouse at dusk.jpg", size: 9.4 * MB, w: 6000, h: 4000, format: "JPEG", match: 100 },
+      { name: "Lighthouse at dusk (rotated).jpg", size: 9.1 * MB, w: 4000, h: 6000, format: "JPEG", match: 97.4, transform: "rot90" },
+      { name: "Lighthouse at dusk mirrored.jpg", size: 3.2 * MB, w: 3000, h: 2000, format: "JPEG", match: 94.8, transform: "flipH" },
+    ].map((m) => ({ ...m, size: Math.round(m.size) })));
+  }
+  // an undecodable exact pair: byte-identical, no thumbnail
+  add([
+    { name: "IMG_4471.HEIC", size: Math.round(14.2 * MB), w: 0, h: 0, format: "HEIC", match: 100, decodable: false },
+    { name: "IMG_4471 (1).HEIC", size: Math.round(14.2 * MB), w: 0, h: 0, format: "HEIC", match: 100, exact: true, decodable: false },
+  ]);
+  // a thumbnail that fails with 415 although the file decoded
+  add([
+    { name: "scan_0042.tif", size: Math.round(12.8 * MB), w: 5100, h: 7000, format: "TIFF", match: 100, thumbFails: true },
+    { name: "scan_0042 copy.tif", size: Math.round(12.8 * MB), w: 5100, h: 7000, format: "TIFF", match: 100, exact: true, thumbFails: true },
+  ]);
 }
 
 // ---- placeholder images: an SVG landscape per group, varied per member ----
@@ -342,8 +385,8 @@ export function createMockBackend(params) {
       for (const id of batch) deleted.delete(id);
       return { restored: batch, failed: [], undoDepth: undoStack.length };
     },
-    open_file: () => null,
-    reveal_file: () => null,
+    open_file: ({ fileId }) => { window.dispatchEvent(new CustomEvent("mock-action", { detail: { cmd: "open_file", id: fileId } })); return null; },
+    reveal_file: ({ fileId }) => { window.dispatchEvent(new CustomEvent("mock-action", { detail: { cmd: "reveal_file", id: fileId } })); return null; },
     copy_text: async ({ text }) => { try { await navigator.clipboard.writeText(text); } catch { /* not allowed */ } return null; },
     cache_info: () => ({ entries: 48213, bytes: 31_457_280, path: "C:\\Users\\Sam\\AppData\\Local\\DuplicateImageFinder\\cache.sqlite" }),
     clear_cache: () => {
@@ -351,7 +394,7 @@ export function createMockBackend(params) {
       if (running) throw "The cache cannot be cleared while a scan runs.";
       return null;
     },
-    app_info: () => ({ version: "2.0.0 (mock)", cachePath: "C:\\Users\\Sam\\AppData\\Local\\DuplicateImageFinder\\cache.sqlite",
+    app_info: () => ({ version: "2.1.0 (mock)", cachePath: "C:\\Users\\Sam\\AppData\\Local\\DuplicateImageFinder\\cache.sqlite",
       settingsPath: "C:\\Users\\Sam\\AppData\\Roaming\\DuplicateImageFinder\\settings.json" }),
   };
 
@@ -386,7 +429,7 @@ export function createMockBackend(params) {
     thumbUrl(sid, fileId) {
       const f = fileById.get(fileId);
       const m = memberById.get(fileId);
-      if (!f || !f.decodable || !m || sid !== result?.scanId) return "data:,"; // fails to load, like a 404/415
+      if (!f || !f.decodable || f._thumbFails || !m || sid !== result?.scanId) return "data:,"; // fails to load, like a 404/415
       if (!f._url) f._url = sceneSvg(f, m);
       return f._url;
     },

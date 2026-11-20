@@ -9,7 +9,10 @@ Protocol: the Tauri API is there and the UI is not in mock mode, no CSP
 violation, start_scan and its scan-finished, get_results has 2 groups, a
 thumbnail is served as a JPEG, the UI shows the groups, a screenshot to
 probe\\out\\app_smoke.png, and delete_files + undo_delete checked on disk.
-Then WM_CLOSE, a kill after 5 s, and the temp folder is deleted.
+Then WM_CLOSE, a kill after 5 s, and the temp folder is deleted. When every
+step passed and the page text shows no path under the user's profile, the
+capture is copied to docs\\screenshot.png (the pictures live under
+C:\\Windows\\Temp for this, when that folder is writable).
 
 Standard library only: the websocket client is a minimal one below.
 Exit code 0 = every check passed.
@@ -35,12 +38,21 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "dist", "DuplicateImageFinderV2.exe")
 OUT = os.path.join(ROOT, "probe", "out")
+DOCS_SHOT = os.path.join(ROOT, "docs", "screenshot.png")
+VERSION = "2.1.0"
 PORT = 9341
+# The UI shows full folder paths and docs\screenshot.png is public, so the
+# pictures go under a temp base whose path holds no user name.
+PUBLIC_TEMP = r"C:\Windows\Temp"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 GROUP_A = ["a1_original.jpg", "a2_copy.jpg", "a3_reencode.jpg", "a4_half.png"]
 GROUP_B = ["b1_original.png", "b2_copy.jpg"]
 
 failures: list[str] = []
+# Set by drive(): the page capture, and whether its visible text is free of
+# the user's profile path (only then may it become docs\screenshot.png).
+shot_png: str | None = None
+shot_private_ok = False
 
 
 def step(name: str, ok: bool, detail: str = "") -> None:
@@ -244,10 +256,13 @@ def cargo_env() -> dict:
 
 
 def make_images(folder: str) -> None:
+    env = cargo_env()
+    # CreateProcess looks the program up on this process's PATH, not env's.
+    cargo = shutil.which("cargo", path=env["PATH"]) or "cargo"
     r = subprocess.run(
-        ["cargo", "run", "--quiet", "-p", "dupapp", "--example", "app_make_images", "--", folder],
+        [cargo, "run", "--quiet", "-p", "dupapp", "--example", "app_make_images", "--", folder],
         cwd=ROOT,
-        env=cargo_env(),
+        env=env,
         capture_output=True,
         text=True,
         creationflags=NO_WINDOW,
@@ -320,6 +335,7 @@ def windows_of_name() -> list[str]:
 
 
 def drive(proc: subprocess.Popen, images: str) -> None:
+    global shot_png, shot_private_ok
     cdp = Cdp(page_target(30))
     cdp.call("Page.enable")
     cdp.call("Network.enable")
@@ -333,9 +349,23 @@ def drive(proc: subprocess.Popen, images: str) -> None:
     time.sleep(1.0)
 
     has_api = cdp.eval("typeof window.__TAURI__.core.invoke === 'function'")
-    mock = cdp.eval("!!(window.__dif || document.querySelector('.mock-badge'))")
+    # api.js exports isMock; the mock backend's app_info says "(mock)" in the
+    # version, which the brand shows.
+    mock = cdp.eval(
+        "import(new URL('js/api.js', location.href).href).then(m => m.isMock)"
+    )
+    brand = cdp.wait_for(
+        "document.getElementById('app-version')?.textContent || ''", 15, "brand version text"
+    )
     origin = cdp.eval("location.origin")
-    step("Tauri API present, not mock mode", bool(has_api) and not mock, f"origin {origin}")
+    step(
+        "Tauri API present, not mock mode",
+        bool(has_api) and mock is False and "mock" not in brand.lower(),
+        f"origin {origin}, isMock {mock}, brand {brand!r}",
+    )
+    fatal = cdp.eval("!!document.getElementById('fatal')")
+    step("no backend-missing page (#fatal)", not fatal)
+    step("brand shows the version", brand == f"Version {VERSION}", repr(brand))
 
     end = time.time() + 6
     hwnds: list[int] = []
@@ -346,7 +376,7 @@ def drive(proc: subprocess.Popen, images: str) -> None:
     step("window shown on the internal display", any(r[0] >= 2600 for r in rects), str(rects))
 
     info = invoke(cdp, "app_info")
-    step("app_info", isinstance(info, dict) and info.get("version") == "2.0.0", json.dumps(info))
+    step("app_info", isinstance(info, dict) and info.get("version") == VERSION, json.dumps(info))
 
     # The scan, with the finished event caught in the page.
     cdp.eval(
@@ -381,11 +411,22 @@ def drive(proc: subprocess.Popen, images: str) -> None:
     scan_id = res["scanId"]
 
     # UI renders the groups; its thumbnails come over thumb.localhost.
-    heads = cdp.wait_for(
-        "document.querySelectorAll('#viewResults .vi-head').length || 0", 20, "group headers"
+    cdp.wait_for(
+        "document.querySelectorAll('#glist section.group').length || 0", 20, "group sections"
     )
-    step("UI shows the groups", heads == 2, f"{heads} .vi-head")
-    cdp.pump(3.0)
+    cdp.pump(1.0)
+    heads = cdp.eval("document.querySelectorAll('#glist section.group').length")
+    step("UI shows the groups", heads == 2, f"{heads} #glist section.group")
+    tiles = cdp.eval(
+        "[...document.querySelectorAll('#glist .tile[data-id]')].map(t => +t.dataset.id)"
+    )
+    want_ids = sorted(ids[n] for n in GROUP_A + GROUP_B)
+    step(
+        "UI shows a tile per file",
+        len(tiles) == 6 and sorted(tiles) == want_ids,
+        f"{len(tiles)} .tile[data-id]: {sorted(tiles)}",
+    )
+    cdp.pump(2.0)
     thumbs = [
         e["params"]
         for e in cdp.events
@@ -411,12 +452,21 @@ def drive(proc: subprocess.Popen, images: str) -> None:
     cspv = cdp.eval("window.__cspv")
     step("no CSP violations", cspv == [], json.dumps(cspv))
 
+    # The scan's toast (5 s) would cover the results; wait it out, best effort.
+    try:
+        cdp.wait_for("!document.querySelector('.toast')", 10, "toasts gone")
+    except TimeoutError:
+        pass
+    text = cdp.eval("document.body.innerText") or ""
+    profile = os.path.expanduser("~").lower()
+    shot_private_ok = profile not in text.lower()
     shot = cdp.call("Page.captureScreenshot", {"format": "png"})
     os.makedirs(OUT, exist_ok=True)
     png = os.path.join(OUT, "app_smoke.png")
     with open(png, "wb") as f:
         f.write(base64.b64decode(shot["data"]))
     step("screenshot", os.path.getsize(png) > 1000, png)
+    shot_png = png
 
     # Delete + undo, checked on disk.
     victims = ["a2_copy.jpg", "a3_reencode.jpg"]
@@ -498,11 +548,21 @@ def close(proc: subprocess.Popen) -> None:
         step("closed by WM_CLOSE", False, "killed after 5 s")
 
 
+def make_temp() -> str:
+    """A temp folder under PUBLIC_TEMP when it is writable, else the normal
+    temp folder (then the docs screenshot is not refreshed)."""
+    try:
+        return tempfile.mkdtemp(prefix="dif2_smoke_", dir=PUBLIC_TEMP)
+    except OSError:
+        return tempfile.mkdtemp(prefix="dif2_smoke_")
+
+
 def main() -> int:
     if not os.path.isfile(EXE):
         print(f"missing {EXE}: run build.bat first")
         return 2
-    tmp = tempfile.mkdtemp(prefix="dif2_smoke_")
+    tmp = make_temp()
+    print(f"image folder base: {tmp}", flush=True)
     try:
         run(tmp)
     except Exception as e:  # noqa: BLE001 - report any failure as a step
@@ -515,6 +575,13 @@ def main() -> int:
             except OSError:
                 time.sleep(0.5)
         step("temp folder deleted", not os.path.exists(tmp), tmp)
+    if failures or not shot_png:
+        print(f"docs screenshot not refreshed: a step failed ({DOCS_SHOT})")
+    elif not shot_private_ok:
+        print(f"docs screenshot not refreshed: the page shows the profile path ({DOCS_SHOT})")
+    else:
+        shutil.copyfile(shot_png, DOCS_SHOT)
+        print(f"docs screenshot refreshed: {DOCS_SHOT}")
     print("RESULT:", "PASS" if not failures else f"FAIL ({', '.join(failures)})")
     return 0 if not failures else 1
 
