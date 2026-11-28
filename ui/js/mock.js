@@ -10,7 +10,14 @@
 //   none      the scan finds no duplicates
 //   fail      the scan fails with an error message
 //   errors    2,000 listed read errors (errorCount 2,345)
-//   cmderr    pick_folders and clear_cache reject, to show error toasts
+//   cmderr    pick_folders, pick_image and clear_cache reject, to show error toasts
+//   query     start in "Find by image" mode with a picked search image and a
+//             finished by-image result loaded (with none: no match)
+//
+// Find by image: "Choose image" cycles through three fake images: a JPEG,
+// a HEIC with no preview (its scan finds byte-identical copies only and
+// reports one error for the search image) and a PNG with a long name. A
+// dropped file with an image extension becomes the search image.
 //
 // Every scan with groups also has three fixed demo groups near the top: a
 // rotated and a mirrored copy, a pair of exact copies that cannot be decoded
@@ -133,7 +140,7 @@ function generate(scanId, req, nGroups, opts) {
     elapsedMs: 0,
   };
   return { scanId, folders: [...req.folders], minMatch: req.minMatch, matchTransforms: req.matchTransforms,
-    files, groups, summary, errors, errorCount };
+    files, groups, summary, errors, errorCount, queryImage: null, queryFileId: null };
 }
 
 // Fixed groups that show the image-specific parts of the UI.
@@ -171,6 +178,86 @@ function demoGroups(r, files, groups, folderPool, req) {
     { name: "scan_0042.tif", size: Math.round(12.8 * MB), w: 5100, h: 7000, format: "TIFF", match: 100, thumbFails: true },
     { name: "scan_0042 copy.tif", size: Math.round(12.8 * MB), w: 5100, h: 7000, format: "TIFF", match: 100, exact: true, thumbFails: true },
   ]);
+}
+
+// ---- find by image ----
+const IMAGE_EXT = /\.(jpe?g|png|gif|bmp|tiff?|webp|heic|heif|avif|jxl|ico)$/i;
+const NO_PREVIEW_EXT = /\.(heic|heif|avif|jxl)$/i;
+const PICKS = [
+  { path: "C:\\Users\\Sam\\Desktop\\Lighthouse at dusk.jpg", w: 6000, h: 4000, size: 9_856_000, format: "JPEG" },
+  { path: "C:\\Users\\Sam\\Downloads\\IMG_4471.HEIC", w: 4032, h: 3024, size: 2_914_000, format: "HEIC" },
+  { path: "D:\\Archive\\Scans from the old laptop\\Family albums 1998-2012\\Summer\\Beach day at the old pier, the long version 2009-08-14.png", w: 2048, h: 1536, size: 4_210_000, format: "PNG" },
+];
+const splitPath = (p) => { const i = p.lastIndexOf("\\"); return { name: p.slice(i + 1), folder: i > 0 ? p.slice(0, i) : p }; };
+const seedOf = (s) => { let x = 7; for (const c of s) x = (Math.imul(x, 31) + c.charCodeAt(0)) >>> 0; return x % 100000; };
+
+/** The fake file behind a search image path (a pick, or a dropped path). */
+function imageInfo(path) {
+  const known = PICKS.find((p) => p.path.toLowerCase() === path.toLowerCase());
+  const ext = (path.match(/\.([^.\\]+)$/) || [, "jpg"])[1].toUpperCase();
+  const base = known || { path, w: 4032, h: 3024, size: 3_400_000, format: ext === "JPG" ? "JPEG" : ext };
+  return { ...base, ...splitPath(path), decodable: !NO_PREVIEW_EXT.test(path), seed: seedOf(path.toLowerCase()) };
+}
+
+function generateQuery(scanId, req, none) {
+  const r = rng(77 + req.minMatch);
+  const q = imageInfo(req.queryImage);
+  const roots = req.folders.length ? req.folders : SAMPLE_FOLDERS[0];
+  const folderPool = [];
+  for (const root of roots) for (const sub of req.recursive ? SUBFOLDERS : [""]) folderPool.push(sub ? `${root}\\${sub}` : root);
+  const stem = q.name.replace(/\.[^.]+$/, "");
+  const ext = q.name.slice(stem.length);
+  const errors = [];
+  for (let i = 0; i < 17; i++) errors.push({ path: `${pick(r, folderPool)}\\broken_${i + 1}.jpg`, message: pick(r, ERR_MSGS) });
+  let specs;
+  if (!q.decodable) {
+    // the search image cannot be decoded: byte-identical copies only, and one error says so
+    errors.unshift({ path: q.path, message: "The search image could not be decoded (HEIF needs the Store extension). Only byte-identical copies were looked for." });
+    specs = [{ name: q.name, match: 100, exact: true, s: 1 }, { name: `${stem} (1)${ext}`, match: 100, exact: true, s: 1 }];
+  } else {
+    specs = [
+      { name: q.name, match: 100, exact: true, s: 1 },
+      { name: `${stem}_small.jpg`, match: 99.1, s: 0.5 },
+      req.matchTransforms ? { name: `${stem} (rotated).jpg`, match: 97.4, s: 1, transform: "rot90" } : { name: `${stem} (1).jpg`, match: 97.4, s: 0.75 },
+      { name: `${stem}-edited.jpg`, match: 94.6, s: 0.75 },
+      req.matchTransforms ? { name: `${stem} mirrored.jpg`, match: 93.2, s: 0.4, transform: "flipH" } : null,
+      { name: `${stem} web.jpg`, match: 91.8, s: 0.25 },
+      { name: `IMG_${2000 + Math.floor(r() * 7000)}.jpg`, match: 88.3, s: 0.5 },
+      { name: `${stem} print.jpg`, match: 84.9, s: 1 },
+      { name: `Screenshot 2024-03-1${Math.floor(r() * 9)}.png`, match: 78.2, s: 0.4 },
+      { name: `wallpaper_${Math.floor(r() * 900) + 10}.jpg`, match: 72.5, s: 0.75 },
+    ].filter((m) => m && m.match >= req.minMatch);
+  }
+  if (none) specs = [];
+  const files = [];
+  const members = [];
+  if (specs.length) {
+    const fq = { id: 1, path: q.path, name: q.name, folder: q.folder, size: q.size, modified: Date.UTC(2024, 6, 2, 9, 15),
+      width: q.decodable ? q.w : 0, height: q.decodable ? q.h : 0, format: q.format, decodable: q.decodable, _seed: q.seed, _match: 100 };
+    files.push(fq);
+    members.push({ fileId: 1, reference: true, match: 100, exact: true, transform: "none" });
+    specs.forEach((m, i) => {
+      const id = i + 2;
+      const folder = folderPool[(i * 7 + 3) % folderPool.length];
+      let w = Math.round(q.w * m.s), h = Math.round(q.h * m.s);
+      if (["rot90", "rot270", "transpose", "transverse"].includes(m.transform)) [w, h] = [h, w];
+      const size = m.exact ? q.size : Math.round(q.size * m.s * m.s * (0.6 + r() * 0.4));
+      files.push({ id, path: `${folder}\\${m.name}`, name: m.name, folder, size,
+        modified: Date.UTC(2024, 6, 2 + i * 9, 12), width: q.decodable ? w : 0, height: q.decodable ? h : 0,
+        format: m.name.endsWith(".png") ? "PNG" : m.exact ? q.format : "JPEG", decodable: q.decodable, _seed: q.seed, _match: m.match });
+      members.push({ fileId: id, reference: false, match: m.match, exact: !!m.exact, transform: m.transform || "none" });
+    });
+  }
+  const groups = members.length ? [{
+    id: 1, members, minMatch: Math.min(...members.map((m) => m.match)), allExact: members.every((m) => m.exact),
+    reclaimable: files.slice(1).reduce((a, f) => a + f.size, 0),
+  }] : [];
+  const summary = {
+    scanned: 1840, cached: req.useCache ? 1288 : 0, failed: errors.length, skipped: 23,
+    groups: groups.length, duplicates: Math.max(0, members.length - 1), reclaimable: groups[0]?.reclaimable || 0, elapsedMs: 0,
+  };
+  return { scanId, folders: [...req.folders], minMatch: req.minMatch, matchTransforms: req.matchTransforms,
+    files, groups, summary, errors, errorCount: errors.length, queryImage: q.path, queryFileId: groups.length ? 1 : null };
 }
 
 // ---- placeholder images: an SVG landscape per group, varied per member ----
@@ -236,7 +323,25 @@ export function createMockBackend(params) {
     for (const g of res.groups) for (const m of g.members) memberById.set(m.fileId, m);
   };
 
-  if (flags.has("results")) {
+  // search images handed out by pick_image / resolve_drop_image: token -> imageInfo
+  const picked = new Map();
+  let pickImageCount = 0;
+  const toPicked = (path) => {
+    const info = imageInfo(path);
+    const token = ++scanId; // tokens share the scan id counter (IPC.md)
+    picked.set(token, info);
+    return { path: info.path, name: info.name, folder: info.folder, token };
+  };
+  let startState = null;
+
+  if (flags.has("query")) {
+    const q = toPicked(PICKS[0].path);
+    pickImageCount = 1;
+    startState = { mode: "image", query: q };
+    const req = { folders: SAMPLE_FOLDERS[0], recursive: true, minMatch: settings.minMatch, matchTransforms: true, useCache: true, queryImage: q.path };
+    setResult(generateQuery(++scanId, req, flags.has("none")));
+    result.summary.elapsedMs = 2310;
+  } else if (flags.has("results")) {
     scanId = 1;
     const req = { folders: SAMPLE_FOLDERS[0], recursive: true, minMatch: settings.minMatch, matchTransforms: true, useCache: true };
     setResult(generate(scanId, req, nGroups, { errors: flags.has("errors") }));
@@ -276,7 +381,7 @@ export function createMockBackend(params) {
         await sleep(100);
       }
     }
-    const res = generate(id, req, nGroups, { errors: flags.has("errors") });
+    const res = req.queryImage ? generateQuery(id, req, flags.has("none")) : generate(id, req, nGroups, { errors: flags.has("errors") });
     res.summary.elapsedMs = Math.round(performance.now() - started);
     // Only a completed scan replaces the result and clears deletes and undo.
     setResult(res);
@@ -313,9 +418,18 @@ export function createMockBackend(params) {
       }
       return out;
     },
+    pick_image: () => {
+      if (flags.has("cmderr")) throw "The image dialog could not be opened.";
+      return toPicked(PICKS[pickImageCount++ % PICKS.length].path);
+    },
+    resolve_drop_image: ({ paths }) => {
+      const p = paths.find((x) => IMAGE_EXT.test(x));
+      return p ? toPicked(p) : null;
+    },
     start_scan: ({ request }) => {
       if (running) throw "A scan is already running.";
       if (!request.folders.length) throw "Add at least one folder to scan.";
+      if (request.queryImage && !IMAGE_EXT.test(request.queryImage)) throw `The search image is not there: ${request.queryImage}`;
       const id = ++scanId;
       const ctl = { cancel: false };
       running = ctl;
@@ -329,11 +443,17 @@ export function createMockBackend(params) {
       for (const g of result.groups) {
         if (presentMembers(g).length >= 2) groups.push(g);
       }
-      const files = result.files.filter((f) => !deleted.has(f.id));
-      return { ...result, files, groups, undoDepth: undoStack.length };
+      let files = result.files.filter((f) => !deleted.has(f.id));
+      let queryFileId = result.queryFileId;
+      if (result.queryImage && !groups.length) { files = []; queryFileId = null; } // every match deleted
+      return { ...result, files, groups, queryFileId, undoDepth: undoStack.length };
     },
     auto_select: ({ rule, folder }) => {
       if (!result) return [];
+      // find by image: every present match, never the search image, whatever the rule
+      if (result.queryImage) {
+        return result.groups.flatMap((g) => presentMembers(g)).filter((m) => m.fileId !== result.queryFileId).map((m) => m.fileId);
+      }
       const out = [];
       const key = {
         highestResolution: (f) => -(f.width * f.height), lowestResolution: (f) => f.width * f.height,
@@ -363,6 +483,7 @@ export function createMockBackend(params) {
       const MB = 1048576;
       for (const id of fileIds) {
         const f = fileById.get(id);
+        if (result?.queryImage && id === result.queryFileId) { rep.refused.push({ fileId: id, reason: "the search image is kept" }); continue; }
         if (!f || deleted.has(id)) { rep.failed.push({ fileId: id, message: "The file is no longer there." }); continue; }
         if (f.path.startsWith("E:\\")) { rep.refused.push({ fileId: id, reason: "Drive E: has no Recycle Bin, so this delete would be permanent." }); continue; }
         if (!tooBig && f.size > 20 * MB) { // one oversized file per batch
@@ -394,7 +515,7 @@ export function createMockBackend(params) {
       if (running) throw "The cache cannot be cleared while a scan runs.";
       return null;
     },
-    app_info: () => ({ version: "2.1.0 (mock)", cachePath: "C:\\Users\\Sam\\AppData\\Local\\DuplicateImageFinder\\cache.sqlite",
+    app_info: () => ({ version: "2.2.0 (mock)", cachePath: "C:\\Users\\Sam\\AppData\\Local\\DuplicateImageFinder\\cache.sqlite",
       settingsPath: "C:\\Users\\Sam\\AppData\\Roaming\\DuplicateImageFinder\\settings.json" }),
   };
 
@@ -433,5 +554,14 @@ export function createMockBackend(params) {
       if (!f._url) f._url = sceneSvg(f, m);
       return f._url;
     },
+    pickedUrl(token) {
+      const info = picked.get(token);
+      if (!info || !info.decodable) return "data:,"; // fails to load, like a 404/415
+      if (!info._url) {
+        info._url = sceneSvg({ _seed: info.seed, _match: 100, width: info.w, height: info.h }, { transform: "none", exact: true });
+      }
+      return info._url;
+    },
+    mockStart: () => startState,
   };
 }

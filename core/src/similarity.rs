@@ -267,7 +267,7 @@ pub fn compare(a: &Hashes, b: &Hashes, p: &Params) -> Option<PairDist> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn h(d: u64, p: u64) -> Hashes {
@@ -439,7 +439,7 @@ mod tests {
 
     /// A unit whose 8 variants are distinct random hashes and whose colour
     /// grid is asymmetric, so the best transform is unique.
-    fn asymmetric(seed: u64) -> Hashes {
+    pub(crate) fn asymmetric(seed: u64) -> Hashes {
         let mut s = seed;
         let mut next = || {
             s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -461,7 +461,7 @@ mod tests {
 
     /// b = T(a) for a transform t: b's variants are a's re-indexed so the
     /// group law holds: variants of T(a) are (T_k o T)(a).
-    fn apply(a: &Hashes, t: Transform) -> Hashes {
+    pub(crate) fn apply(a: &Hashes, t: Transform) -> Hashes {
         let mut out = *a;
         for (k, slot) in out.variants.iter_mut().enumerate() {
             let tk = Transform::from_index(k);

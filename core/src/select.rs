@@ -64,6 +64,9 @@ fn keeper<'a>(
 /// The file ids to mark for deletion: per group, every present (not
 /// deleted) member except one keeper. Groups with fewer than two present
 /// members return nothing. `folder` is used by `preferFolder` only.
+///
+/// For a find-by-image result (`query_image` set) it returns every present
+/// match and never the search image, whatever the rule.
 pub fn auto_select(
     result: &ScanResult,
     deleted: &HashSet<u32>,
@@ -72,6 +75,20 @@ pub fn auto_select(
 ) -> Vec<u32> {
     let by_id: HashMap<u32, &FileEntry> = result.files.iter().map(|f| (f.id, f)).collect();
     let mut out = Vec::new();
+    if result.query_image.is_some() {
+        // Find by image: every present match, never the search image (the
+        // reference), whatever the rule.
+        for g in &result.groups {
+            out.extend(
+                g.members
+                    .iter()
+                    .filter(|m| !m.reference && Some(m.file_id) != result.query_file_id)
+                    .filter(|m| !deleted.contains(&m.file_id) && by_id.contains_key(&m.file_id))
+                    .map(|m| m.file_id),
+            );
+        }
+        return out;
+    }
     for g in &result.groups {
         let present: Vec<&FileEntry> = g
             .members
@@ -212,6 +229,9 @@ pub fn present_view(result: &ScanResult, deleted: &HashSet<u32>) -> ScanResult {
         errors: result.errors.clone(),
         error_count: result.error_count,
         undo_depth: result.undo_depth,
+        query_image: result.query_image.clone(),
+        // None once the search image's group is left out.
+        query_file_id: result.query_file_id.filter(|id| kept.contains(id)),
         stale_matches: stale,
     }
 }
@@ -292,6 +312,8 @@ mod tests {
             errors: vec![],
             error_count: 0,
             undo_depth: 3,
+            query_image: None,
+            query_file_id: None,
             stale_matches: 0,
         }
     }
@@ -437,6 +459,8 @@ mod tests {
             errors: vec![],
             error_count: 0,
             undo_depth: 0,
+            query_image: None,
+            query_file_id: None,
             stale_matches: 0,
         }
     }
@@ -507,6 +531,8 @@ mod tests {
                 "groups",
                 "matchTransforms",
                 "minMatch",
+                "queryFileId",
+                "queryImage",
                 "scanId",
                 "summary",
                 "undoDepth"
@@ -566,5 +592,120 @@ mod tests {
         assert_ne!(m.transform, Transform::None, "relative to the rotated copy");
         assert_eq!(g.reclaimable, 500);
         assert_eq!(v.stale_matches, 0);
+    }
+
+    /// A find-by-image result: the search image (small, low resolution, so
+    /// every rule would pick another keeper) and three matches.
+    fn query_result() -> ScanResult {
+        let mut rng = Rng(3);
+        let base = random_unit(&mut rng);
+        let q = record("Q\\search.jpg", 10, &base, 1, 50);
+        let files = vec![
+            record(
+                "a\\big.jpg",
+                9000,
+                &near_copy(&mut rng, &base, 1, Transform::None),
+                2,
+                900,
+            ),
+            record("b\\copy.jpg", 10, &base, 1, 50),
+            record(
+                "c\\mid.jpg",
+                500,
+                &near_copy(&mut rng, &base, 1, Transform::None),
+                3,
+                300,
+            ),
+        ];
+        let m = crate::query::match_query(&q, &files, &Params::new(95, false));
+        assert_eq!(m.groups.len(), 1, "setup: one group");
+        assert_eq!(m.groups[0].members.len(), 4, "setup: all matched");
+        let mut groups = m.groups;
+        sort_groups(&mut groups);
+        ScanResult {
+            scan_id: 1,
+            folders: vec![],
+            min_match: 95,
+            match_transforms: false,
+            files: m.files,
+            groups,
+            summary: Summary {
+                groups: 1,
+                duplicates: 3,
+                reclaimable: 9510,
+                ..Summary::default()
+            },
+            errors: vec![],
+            error_count: 0,
+            undo_depth: 0,
+            query_image: Some("Q\\search.jpg".into()),
+            query_file_id: m.query_file_id,
+            stale_matches: 0,
+        }
+    }
+
+    #[test]
+    fn auto_select_of_a_query_result_takes_every_match_never_the_query() {
+        let r = query_result();
+        let q = r.query_file_id.unwrap();
+        let mut all: Vec<u32> = r.groups[0].members[1..].iter().map(|m| m.file_id).collect();
+        all.sort();
+        for rule in [
+            KeepRule::HighestResolution,
+            KeepRule::LowestResolution,
+            KeepRule::LargestFile,
+            KeepRule::SmallestFile,
+            KeepRule::Newest,
+            KeepRule::Oldest,
+            KeepRule::PreferFolder,
+        ] {
+            for folder in [None, Some("Q"), Some("a")] {
+                let mut got = auto_select(&r, &HashSet::new(), rule, folder);
+                got.sort();
+                assert_eq!(got, all, "{rule:?} {folder:?}");
+                assert!(!got.contains(&q));
+            }
+        }
+        // Deleted matches are left out; with all of them gone, nothing.
+        let big = id_of(&r, "a\\big.jpg");
+        let d: HashSet<u32> = [big].into_iter().collect();
+        let got = auto_select(&r, &d, KeepRule::HighestResolution, None);
+        assert_eq!(got.len(), 2);
+        assert!(!got.contains(&big) && !got.contains(&q));
+        let d: HashSet<u32> = all.iter().copied().collect();
+        assert!(auto_select(&r, &d, KeepRule::Oldest, None).is_empty());
+    }
+
+    #[test]
+    fn present_view_of_a_query_result() {
+        let r = query_result();
+        let q = r.query_file_id.unwrap();
+        // Nothing deleted: unchanged, query fields kept.
+        assert_eq!(present_view(&r, &HashSet::new()), r);
+        // A match deleted: the search image stays the reference.
+        let big = id_of(&r, "a\\big.jpg");
+        let v = present_view(&r, &[big].into_iter().collect());
+        assert_eq!(v.query_file_id, Some(q));
+        assert_eq!(v.query_image, r.query_image);
+        let g = &v.groups[0];
+        assert_eq!(g.members[0].file_id, q);
+        assert!(g.members[0].reference);
+        assert_eq!(g.members.len(), 3);
+        assert_eq!(g.reclaimable, 510);
+        assert_eq!(v.summary.duplicates, 2);
+        assert_eq!(v.summary.reclaimable, 510);
+        assert_eq!(v.stale_matches, 0);
+        // Every match deleted: the group is left out, and the query id too.
+        let d: HashSet<u32> = r.groups[0].members[1..].iter().map(|m| m.file_id).collect();
+        let v = present_view(&r, &d);
+        assert!(v.groups.is_empty() && v.files.is_empty());
+        assert_eq!(v.query_file_id, None);
+        assert_eq!(v.query_image, r.query_image);
+        assert_eq!(v.summary.groups, 0);
+        assert_eq!(v.summary.duplicates, 0);
+        assert_eq!(v.summary.reclaimable, 0);
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["queryFileId"], serde_json::Value::Null);
+        assert_eq!(json["queryImage"], "Q\\search.jpg");
     }
 }

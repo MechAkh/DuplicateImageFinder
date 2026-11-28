@@ -27,6 +27,16 @@ export function initPanels(app) {
   function firstRun() {
     const add = h("button", { class: "btn primary", type: "button" }, icon("plus", 16), "Add folders");
     add.addEventListener("click", () => app.pickFolders());
+    if (state.mode === "image") {
+      const choose = h("button", { class: "btn", type: "button" }, icon("image", 16), state.query ? "Change image" : "Choose image");
+      choose.addEventListener("click", () => app.pickImage());
+      return h("div", { class: "panel" },
+        h("div", { class: "hero" },
+          icon("image", 52),
+          h("h1", null, state.query ? `Add the folders to search for ${state.query.name}` : "Drop an image and the folders to search"),
+          h("p", null, "The app shows the files in those folders that match the image: copies, re-saved and resized versions."),
+          h("div", { class: "row hero-actions" }, add, choose)));
+    }
     return h("div", { class: "panel" },
       h("div", { class: "hero" },
         icon("drop", 52),
@@ -42,10 +52,21 @@ export function initPanels(app) {
   function ready() {
     const s = state.settings;
     const n = state.folders.length;
-    const scan = h("button", { class: "btn primary", type: "button" }, "Scan now");
+    const nf = n === 1 ? "1 folder" : `${formatCount(n)} folders`;
+    const byImage = state.mode === "image";
+    const q = state.query;
+    if (byImage && !q) {
+      const choose = h("button", { class: "btn primary", type: "button" }, icon("image", 16), "Choose image");
+      choose.addEventListener("click", () => app.pickImage());
+      return h("div", { class: "panel" }, h("div", { class: "card" },
+        h("h1", null, "Choose the image to search for"),
+        h("p", null, `The app looks in the ${nf} for files that match it. You can also drop an image anywhere on the window.`),
+        h("div", { class: "row" }, choose)));
+    }
+    const scan = h("button", { class: "btn primary", type: "button" }, byImage ? "Find matches" : "Scan now");
     scan.addEventListener("click", () => app.startScan());
     return h("div", { class: "panel" }, h("div", { class: "card" },
-      h("h1", null, `Scan ${n === 1 ? "1 folder" : `${formatCount(n)} folders`} for duplicate images`),
+      h("h1", null, byImage ? `Find matches for ${q.name} in ${nf}` : `Scan ${nf} for duplicate images`),
       h("dl", { class: "kv" },
         h("dt", null, "Subfolders"), h("dd", null, s.recursive ? "Included" : "Not included"),
         h("dt", null, "Cache"), h("dd", null, s.useCache ? (state.cache.rows ? `On, ${formatCount(state.cache.rows)} files known` : "On") : "Off, every file is read again"),
@@ -68,6 +89,7 @@ export function initPanels(app) {
     // image finder: Min match is fixed per scan (IPC.md has no regroup)
     const r = state.results;
     const sm = r ? r.summary : sum;
+    if (r && r.query) return noMatches(r);
     if (r && sm && sm.groups > 0) {
       // every group was cut down to one copy by deletes
       const undo = h("button", { class: "btn", type: "button", disabled: !r.undoDepth || null }, "Undo the last delete");
@@ -85,6 +107,37 @@ export function initPanels(app) {
       h("p", null, sm
         ? `Scanned in ${formatDuration(sm.elapsedMs / 1000)} at ${thr}% minimum match. A lower minimum match finds looser copies.`
         : `No images match at ${thr}% or more.`),
+      sm && sm.skipped ? h("p", null, `${plural(sm.skipped, "online-only file was", "online-only files were")} skipped. Make them available on this PC to include them.`) : null,
+      h("div", { class: "row" }, scan, state.errorCount ? errorsLink(state.errorCount) : null)));
+  }
+
+  // find by image, nothing to show: no match at all, or every match deleted
+  function noMatches(r) {
+    const sm = r.summary;
+    const name = r.query.name;
+    if (sm && sm.duplicates > 0) {
+      const undo = h("button", { class: "btn", type: "button", disabled: !r.undoDepth || null }, "Undo the last delete");
+      undo.addEventListener("click", () => app.undo());
+      return h("div", { class: "panel" }, h("div", { class: "card" },
+        h("h1", { class: "q-title", title: r.query.path }, `No matches for ${name} left`),
+        h("p", null, "The deleted matches are in the Recycle Bin. Undo restores them until the next scan. The search image itself is never deleted."),
+        h("div", { class: "row" }, undo)));
+    }
+    // the results come from the last scan, not the current mode: offer the scan only in by-image mode
+    let scan = null;
+    if (state.mode === "image" && state.query) {
+      scan = h("button", { class: "btn", type: "button" }, "Search again");
+      scan.addEventListener("click", () => app.startScan());
+    }
+    const tips = r.minMatch > 70
+      ? (r.matchTransforms ? "Lower Min match to find looser matches." : "Lower Min match, or turn on rotated or mirrored copies, to find more.")
+      : (r.matchTransforms ? "Min match is already at its loosest." : "Turn on rotated or mirrored copies to find turned copies too.");
+    return h("div", { class: "panel" }, h("div", { class: "card" },
+      h("h1", { class: "q-title", title: r.query.path }, `No matches for ${name}`),
+      h("p", null, sm
+        ? `None of the ${plural(sm.scanned, "image", "images")} in ${plural(r.folders.length, "folder", "folders")} match it at ${r.minMatch}% or more${r.matchTransforms ? ", rotated and mirrored copies included" : ""}.`
+        : `Nothing matches it at ${r.minMatch}% or more.`),
+      h("p", null, `${tips}${scan ? " Then search again." : ""}`),
       sm && sm.skipped ? h("p", null, `${plural(sm.skipped, "online-only file was", "online-only files were")} skipped. Make them available on this PC to include them.`) : null,
       h("div", { class: "row" }, scan, state.errorCount ? errorsLink(state.errorCount) : null)));
   }
@@ -186,7 +239,8 @@ export function initPanels(app) {
   subscribe((k) => {
     if (k.has("progress") && mode === "scanning") updateScan();
     // these change what the ready / empty panels say
-    const content = k.has("folders") || k.has("settings") || k.has("cache") || k.has("lastSummary") || k.has("filter") || k.has("results");
+    const content = k.has("folders") || k.has("settings") || k.has("cache") || k.has("lastSummary") || k.has("filter") || k.has("results") ||
+      k.has("mode") || k.has("query");
     if (k.has("scanning") || k.has("view") || k.has("results") || content) render(content && mode !== "list" && mode !== "scanning");
   });
   render(true);

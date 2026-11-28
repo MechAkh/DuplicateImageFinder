@@ -45,6 +45,15 @@ type ScanRequest = {
   minMatch: number;
   matchTransforms: boolean;
   useCache: boolean;
+  queryImage?: string | null; // absolute path of one image: "find by image" (see below). Absent or null: find duplicates.
+};
+
+// One image chosen as the search image (pick_image, resolve_drop_image).
+type PickedImage = {
+  path: string;              // full path, no \\?\ prefix
+  name: string;              // file name
+  folder: string;            // containing folder
+  token: number;             // for the preview URL (see Thumbnails); valid until the app closes
 };
 
 type Phase = "discovering" | "fingerprinting" | "comparing" | "grouping";
@@ -122,6 +131,8 @@ type ScanResult = {
   errors: ScanError[];       // at most 2,000 entries
   errorCount: number;        // total, may exceed errors.length
   undoDepth: number;         // delete batches that Undo can restore now
+  queryImage: string | null; // find by image: the search image's path; null for a duplicate scan
+  queryFileId: number | null;// find by image: the file id of the search image (the reference of the one group); null when nothing matched
 };
 
 type DeleteReport = {
@@ -152,7 +163,9 @@ Argument objects use the camelCase key names shown.
 | `set_window_theme` | `{ theme: Theme }` | `null` | Title bar and window theme. |
 | `pick_folders` | – | `string[]` | Native multi-select folder dialog; `[]` on cancel. |
 | `resolve_drop` | `{ paths: string[] }` | `string[]` | Dropped items → folders: a folder stays, a file becomes its folder, missing paths are dropped, duplicates (case-insensitive) removed. |
-| `start_scan` | `{ request: ScanRequest }` | `{ scanId: number }` | Rejects if a scan is running or `folders` is empty. Progress events may arrive before this resolves. |
+| `pick_image` | – | `PickedImage \| null` | Native single-file dialog with an image filter (the scan's extensions) plus "All files"; `null` on cancel. |
+| `resolve_drop_image` | `{ paths: string[] }` | `PickedImage \| null` | The first dropped path that is an existing file with one of the scan's image extensions; `null` when there is none. |
+| `start_scan` | `{ request: ScanRequest }` | `{ scanId: number }` | Rejects if a scan is running or `folders` is empty. With `queryImage`: rejects when that path is not an existing file. Progress events may arrive before this resolves. |
 | `cancel_scan` | – | `null` | No-op when idle. A `scan-finished` with `cancelled` follows. |
 | `get_results` | – | `ScanResult \| null` | The last **completed** scan; deleted files are left out, and groups with < 2 present members are left out. A cancelled or failed scan changes nothing: the previous result, its deleted files and its undo history stay. A completed scan replaces the result and clears the deleted set and the undo history. `delete_files` and `undo_delete` reject while a scan runs. |
 | `auto_select` | `{ rule: KeepRule, folder: string \| null }` | `number[]` | File ids to mark for deletion: all present members except one keeper per group. `folder` is used by `preferFolder` only. |
@@ -164,6 +177,31 @@ Argument objects use the camelCase key names shown.
 | `cache_info` | – | `CacheInfo` | |
 | `clear_cache` | – | `null` | Rejects while a scan runs. |
 | `app_info` | – | `AppInfo` | |
+
+## Find by image
+
+A scan with `queryImage` looks in the folders for files that match that one
+image. It uses the same pair test as a duplicate scan (both hashes and the
+colour check at `minMatch`, with `matchTransforms` if set), but every file
+is compared with the search image only, not with the other files.
+
+- The search image is fingerprinted first. If it cannot be read, the scan
+  ends with `failed` and the message says so. If it can be read but not
+  decoded, only byte-identical copies are found, and `errors` holds one
+  entry for the search image that says so.
+- The result has at most one group. Its reference (first member,
+  `reference: true`) is the search image, `queryFileId`; the other members
+  are the matches, `match` and `transform` measured against the search
+  image, ordered by `match` descending, then path. `exact` marks a
+  byte-identical copy. A file in the folders with the search image's own
+  path is the search image itself and is not listed a second time. With no
+  match: `groups` and `files` are empty and `queryFileId` is null.
+- `summary.groups` is 0 or 1, `summary.duplicates` is the number of
+  matches, and `reclaimable` is the total size of the matches.
+- The search image is never deleted: `delete_files` puts its id in
+  `refused` ("the search image is kept"), and `auto_select` returns every
+  present match and never the search image, whatever the rule.
+- The mode and the search image are not stored in `Settings`.
 
 ## Events (`listen(name, e => e.payload)`)
 
@@ -198,3 +236,9 @@ http://thumb.localhost/<scanId>/<fileId>?w=<devicePixels>
   protocols on Windows; confirmed in the running app by the smoke test.)
 - Scan ids are seeded from the launch time, so an immutable URL from an
   earlier launch never hits the WebView cache for a new scan.
+- Preview of a picked search image, before any scan:
+  `http://thumb.localhost/picked/<token>?w=<devicePixels>`, with the same
+  buckets, status codes and caching. Tokens come from the same counter as
+  scan ids, so they are unique across launches. Only paths that
+  `pick_image` or `resolve_drop_image` returned have a token. Build the URL
+  through one helper, `pickedUrl(token, w)`.

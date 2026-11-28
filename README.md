@@ -6,11 +6,35 @@ to the **Recycle Bin**. Nothing is ever deleted permanently, and Undo puts
 the files back where they were.
 
 V2 is a rewrite of the Python/Tk app in Rust and Tauri 2. It is one
-standalone Windows `.exe` (Windows 10/11, x64), version 2.1.0.
+standalone Windows `.exe` (Windows 10/11, x64), version 2.2.0.
 
 ![Results view, dark theme, two duplicate groups](docs/screenshot.png)
 
 ---
+
+## What's new in 2.2.0
+
+**Find by image.** Give the app one image and some folders, and it lists
+the files in those folders that match that image.
+
+- At the top of the sidebar, choose **Find by image** in place of **Find
+  duplicates**.
+- Under **Image**, click **Choose image**, or drop an image file onto the
+  window. A preview, the name and the folder are shown; **Change** and
+  **Remove** are next to it.
+- Add the folders to search, as for a duplicate scan. The options
+  (subfolders, cache, rotated or mirrored copies, **Min match**) apply in
+  the same way.
+- Click **Find matches**. The result is one group, **Matches for
+  \<name\>**: the search image first, then the matches from the best match
+  down, each with its match in percent, an **Exact** mark for a
+  byte-identical copy, and the turn of a rotated or mirrored copy.
+- The matches can be ticked, deleted to the Recycle Bin and restored with
+  Undo as usual. The search image itself has no tick box and is never
+  deleted, also when it lies inside one of the folders.
+- Each file is compared with the search image only, so the matches need not
+  look alike among themselves. If the search image cannot be decoded, only
+  byte-identical copies are found, and the error list says so.
 
 ## What's new in 2.1.0
 
@@ -422,7 +446,7 @@ These V1 bugs are fixed in V2:
 ## Project layout
 
 ```
-Cargo.toml          workspace: core, img, shell, app (version 2.1.0, edition 2024)
+Cargo.toml          workspace: core, img, shell, app (version 2.2.0, edition 2024)
 build.bat           release build → dist\DuplicateImageFinderV2.exe
 core\   dupcore     engine, no GUI: discover, similarity, index (MIH/brute),
                     group, select (auto-select), cache (SQLite), settings, scan

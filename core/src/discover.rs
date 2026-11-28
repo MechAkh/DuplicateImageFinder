@@ -83,7 +83,14 @@ pub struct Discovery {
     pub cancelled: bool,
 }
 
-fn mtime_ns(md: &std::fs::Metadata) -> i64 {
+/// Every image extension of the scan (lower case, no dot): the native ones,
+/// then the WIC ones. For the "Images" filter of a file dialog.
+pub fn image_extensions() -> impl Iterator<Item = &'static str> {
+    NATIVE_EXTENSIONS.iter().chain(WIC_EXTENSIONS).copied()
+}
+
+/// Modification time in ns since the Unix epoch, as discovery records it.
+pub fn mtime_ns(md: &std::fs::Metadata) -> i64 {
     match md.modified() {
         Ok(t) => match t.duration_since(UNIX_EPOCH) {
             Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),

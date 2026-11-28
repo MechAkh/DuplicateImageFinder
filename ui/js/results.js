@@ -49,8 +49,12 @@ export function initResults(app) {
   let undoNames = [];
 
   const isTicked = (id) => state.ticked.has(id);
+  // find by image: the search image is never ticked (click, keyboard, Select all, menu)
+  const isQuery = (id) => state.results?.query?.fileId != null && state.results.query.fileId === id;
+  const dropQueryTick = () => { const q = state.results?.query?.fileId; if (q != null) state.ticked.delete(q); };
 
   function toggle(id) {
+    if (isQuery(id)) return;
     if (state.ticked.has(id)) state.ticked.delete(id); else state.ticked.add(id);
     touch("ticked");
   }
@@ -68,6 +72,7 @@ export function initResults(app) {
     const hit = memberIndex().get(id);
     if (!hit) return;
     for (const m of hit.g.members) { if (m.id === id) state.ticked.delete(m.id); else state.ticked.add(m.id); }
+    dropQueryTick();
     touch("ticked");
   }
 
@@ -107,14 +112,17 @@ export function initResults(app) {
 
   function menuAt(id, x, y, returnTo) {
     const on = state.ticked.has(id);
-    openMenu(x, y, [
+    const items = [
       { label: "View larger", hint: "Enter", run: () => view(id) },
       { label: "Open", run: () => openExternal(id) },
       { label: "Show in Explorer", run: () => reveal(id) },
       { label: "Copy path", run: () => copyPath(id) },
-      { label: "Keep this one", run: () => keepThisOne(id) },
-      { label: on ? "Untick" : "Tick", hint: "Space", run: () => toggle(id) },
-    ], returnTo || lastFocusEl);
+    ];
+    if (!isQuery(id)) {
+      items.push({ label: "Keep this one", run: () => keepThisOne(id) },
+        { label: on ? "Untick" : "Tick", hint: "Space", run: () => toggle(id) });
+    }
+    openMenu(x, y, items, returnTo || lastFocusEl);
   }
 
   const list = new GroupList(scroller, {
@@ -209,6 +217,7 @@ export function initResults(app) {
       const ids = await api.autoSelect(rule, folder);
       state.ticked = new Set(ids);
       pruneTicks();
+      dropQueryTick();
       touch("ticked");
       const kept = rule === "preferFolder" ? `a file from ${folder} when it has one` : KEPT[rule] || "one file";
       toast({ text: `Ticked ${plural(state.ticked.size, "file", "files")}. Each group keeps ${kept}.` });
@@ -217,8 +226,10 @@ export function initResults(app) {
     } finally { autoBusy = false; }
   });
   $("#select-all").addEventListener("click", () => {
-    // every file but member 0 (the best copy, or the best copy left after a delete)
-    for (const g of state.view) g.members.forEach((m, i) => { if (i > 0) state.ticked.add(m.id); });
+    // every file but member 0 (the best copy, or the best copy left after a delete;
+    // find by image: the search image, so every match)
+    for (const g of state.view) g.members.forEach((m, i) => { if (i > 0 && !m.query) state.ticked.add(m.id); });
+    dropQueryTick();
     touch("ticked");
   });
   $("#clear-sel").addEventListener("click", () => { state.ticked.clear(); touch("ticked"); });
@@ -235,6 +246,8 @@ export function initResults(app) {
     api.setSort(state.settings.groupSort);
     set({ results: r, errorCount: r.errorCount });
     pruneTicks();
+    dropQueryTick();
+    renderMode();
     let pos = null;
     if (focusId != null) {
       state.view.some((g, gi) => g.members.some((m, mi) => (m.id === focusId ? (pos = { g: gi, m: mi }) : false)));
@@ -335,7 +348,13 @@ export function initResults(app) {
     const groups = r.groups.length;
     const dups = r.groups.reduce((a, g) => a + g.members.length - 1, 0);
     const filtered = state.filter.trim() && state.view.length !== groups;
-    const parts = [
+    const parts = r.query ? [
+      // find by image: "12 matches for beach.jpg, 48 MB to free"
+      h("span", { class: "q-sum" }, h("span", { class: "big-num" }, formatCount(dups)), ` ${dups === 1 ? "match" : "matches"} for `,
+        h("strong", { class: "q-name", title: r.query.path }, r.query.name)),
+      h("span", { class: "stat" }, h("strong", null, formatSize(r.totalReclaimableBytes)), " to free"),
+      filtered ? h("span", { class: "stat" }, "hidden by the filter") : null,
+    ].filter(Boolean) : [
       h("span", null, h("span", { class: "big-num" }, formatCount(filtered ? state.view.length : groups)), " ", filtered ? `of ${formatCount(groups)} groups` : groups === 1 ? "group" : "groups"),
       h("span", { class: "stat" }, h("strong", null, formatCount(dups)), dups === 1 ? " duplicate" : " duplicates"),
       h("span", { class: "stat" }, h("strong", null, formatSize(r.totalReclaimableBytes)), " reclaimable"),
@@ -351,6 +370,16 @@ export function initResults(app) {
         plural(online, "online-only file skipped", "online-only files skipped")));
     }
     $("#summary").replaceChildren(...parts);
+  }
+
+  // find by image: one group, so sorting, the Keep rule and Auto-select have no meaning
+  function renderMode() {
+    const q = !!state.results?.query;
+    sortSel.closest(".select-wrap").hidden = q;
+    keepSel.closest(".select-wrap").hidden = q;
+    $("#apply-auto").hidden = q;
+    $(".ab-sep").hidden = q;
+    scroller.setAttribute("aria-label", q ? "Matches for the search image" : "Duplicate groups");
   }
 
   function renderSelection() {

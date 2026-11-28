@@ -5,7 +5,7 @@ This file guides Claude Code when working in this repository.
 > Cross-project conventions and machine facts shared with the sibling
 > projects live in the parent folder's `..\CLAUDE.md`, not here. This file
 > covers only what is specific to **this** project: Duplicate Image Finder
-> V2 (Rust + Tauri 2, version 2.1.0). V1 is `..\DuplicateImageFinder`
+> V2 (Rust + Tauri 2, version 2.2.0). V1 is `..\DuplicateImageFinder`
 > (Python + Tk). The UI is shared with `..\DuplicateVideoFinderV2` (see
 > "App family").
 
@@ -24,10 +24,10 @@ build.bat
 ```powershell
 # Tests: all crates, or one crate at a time
 cargo test --workspace
-cargo test -p dupcore     # 66 tests
+cargo test -p dupcore     # 83 tests
 cargo test -p dupimg      # 24 tests
 cargo test -p dupshell    # 11 tests
-cargo test -p dupapp      # 13 tests
+cargo test -p dupapp      # 16 tests
 
 # Lint and format
 cargo clippy --workspace --all-targets -- -D warnings
@@ -44,14 +44,17 @@ py -3 -m http.server 5179 --directory ui
   Bin and restore them.
 - The smoke test starts the exe with remote debugging on port 9341 at
   `--window-pos=2700,120`, scans generated images, checks groups,
-  thumbnails, delete and undo, and saves `probe\out\app_smoke.png`.
+  thumbnails, delete and undo, then a find-by-image scan, and saves
+  `probe\out\app_smoke.png` and `probe\out\app_smoke_query.png`.
 - The smoke test finds the UI by these stable DOM hooks; keep them when the
   UI changes: `#add-folders`, `#folder-list .folder`, `#scan-btn`,
   `#panel`, `#glist`, `section.group`, `.tile[data-id]`, `.tile .tick`,
   `#summary`, `#opt-transforms`, `#opt-threshold`, `#tile-size`,
-  `#delete-btn`, `#undo-btn`, `#viewer`, `#fatal` (the error page).
-- Mock switches in the query string: `?mock=results,large,slow,none,fail,errors,cmderr`
-  and `groups=N`. Inside the app the mock loads only with `?mock`; without
+  `#delete-btn`, `#undo-btn`, `#viewer`, `#fatal` (the error page),
+  `#mode-dup`, `#mode-image`, `#query-slot`, `#pick-image`, `#clear-image`.
+- Mock switches in the query string: `?mock=results,large,slow,none,fail,errors,cmderr,query`
+  and `groups=N` (`?mock=query` starts in find-by-image mode with a result;
+  `?mock=query,none` shows its no-match state). Inside the app the mock loads only with `?mock`; without
   the backend the app shows an error page.
 - On this PC, run every test suite, and anything that starts programs,
   through the window guard:
@@ -66,10 +69,11 @@ py -3 -m http.server 5179 --directory ui
 ## Architecture
 
 ```
-Cargo.toml          workspace: core, img, shell, app (version 2.1.0, edition 2024)
+Cargo.toml          workspace: core, img, shell, app (version 2.2.0, edition 2024)
 build.bat           release build → dist\DuplicateImageFinderV2.exe
 core\   dupcore     engine, no GUI: discover, similarity, index (MIH/brute),
-                    group, select (auto-select), cache (SQLite), settings, scan
+                    group, query (find by image), select (auto-select), cache
+                    (SQLite), settings, scan
 img\    dupimg      decode (WIC, jpeg-decoder, image), hashes, thumbnails
 shell\  dupshell    Recycle Bin (IFileOperation, pre-check, restore),
                     Explorer reveal, open
@@ -121,8 +125,16 @@ recorded as a known difference in both CLAUDE.md files.
   unchanged `docs\IPC.md`. The accent here is teal (dark `#5CCBC2`, light
   `#0A756E`).
 - Files identical in both apps today: `ui\js\state.js`, `format.js`,
-  `contextmenu.js`, `dialogs.js`, `keyboard.js`, `grouplist.js`.
+  `contextmenu.js`, `dialogs.js`, `keyboard.js`.
 - Known differences:
+  - **Find by image** (2.2.0) exists only here: the mode control, the
+    "Image" section of the sidebar, `pick_image` / `resolve_drop_image`, and
+    the one-group result whose reference is the search image. The video
+    finder has no such mode.
+  - `grouplist.js`: 4 lines differ here. A group may carry optional
+    `labels` (`title`, `count`, `keep`, `keepTitle`) from `api.js`, used for
+    the "Matches for <name>" header. Without `labels` the file behaves as in
+    the video finder, so the change can be copied there as it is.
   - `dom.js`: 5 more icons here (image, left, right, compare, equal).
   - `layout.js`: tile size 120..360, default 200; 4:3 thumbnails here, 16:9
     there.
@@ -156,6 +168,11 @@ recorded as a known difference in both CLAUDE.md files.
 - **The colour-gate and search cost-model constants come from probes**
   (DESIGN sections 4, 5 and 11). Change them only with a new probe run, and
   update DESIGN.md with the new numbers.
+- **The search image of a find-by-image scan is never deleted and never
+  ticked.** `delete_files` refuses its id ("the search image is kept"),
+  `auto_select` never returns it, and the UI gives its tile no tick box.
+  Each file is compared with the search image only (linear, no MIH index);
+  DESIGN section 13 and `docs\IPC.md` "Find by image".
 - **The scan uses the global rayon pool** (`ScanOptions.threads = None`).
   dupimg keeps one COM init and one WIC factory per worker thread, for the
   thread's life (DESIGN section 3).

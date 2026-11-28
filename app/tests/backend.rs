@@ -79,6 +79,7 @@ fn request(folder: &Path) -> ScanRequest {
         min_match: 90,
         match_transforms: false,
         use_cache: true,
+        query_image: None,
     }
 }
 
@@ -417,4 +418,221 @@ fn cancelled_and_failed_scans_keep_the_previous_result() {
         .collect();
     let out = dupshell::restore(&items);
     assert_eq!(out, vec![dupshell::RestoreOutcome::Restored]);
+}
+
+/// Writes the search image for picture A: a fresh JPEG of the same picture,
+/// outside the scanned folder. Returns its path.
+fn search_image(fx: &Fixture) -> PathBuf {
+    let dir = fx.images.parent().unwrap().join("query");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("search.jpg");
+    let img = common::picture(1, 640, 480);
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 88)
+        .encode_image(&img)
+        .unwrap();
+    path
+}
+
+fn scan_by_image(b: &Arc<Backend>, folder: &Path, query: &Path) -> ScanFinished {
+    let (ev, rx) = Events::new();
+    let mut req = request(folder);
+    req.query_image = Some(format!("  {}  ", query.to_string_lossy()));
+    let id = b.start_scan(req, ev).unwrap().scan_id;
+    let f = rx.recv_timeout(WAIT).expect("scan-finished");
+    assert_eq!(f.scan_id, id);
+    f
+}
+
+#[test]
+fn find_by_image_finds_picture_a_and_keeps_the_search_image() {
+    let _bin = BIN.lock().unwrap_or_else(|p| p.into_inner());
+    let fx = fixture();
+    let query = search_image(&fx);
+    let b = Arc::new(Backend::new(AppPaths::in_dir(&fx.appdata)));
+
+    // Rejections of start_scan.
+    let (ev, _rx) = Events::new();
+    let mut req = request(&fx.images);
+    let missing = fx.images.join("missing.jpg");
+    req.query_image = Some(missing.to_string_lossy().into_owned());
+    assert_eq!(
+        b.start_scan(req.clone(), ev.clone()).unwrap_err(),
+        format!(
+            "The search image was not found: {}",
+            missing.to_string_lossy()
+        )
+    );
+    req.query_image = Some(fx.images.to_string_lossy().into_owned());
+    assert_eq!(
+        b.start_scan(req, ev).unwrap_err(),
+        "Choose an image file to search for."
+    );
+    assert!(!b.is_scanning());
+
+    let f = scan_by_image(&b, &fx.images, &query);
+    assert_eq!(f.status, ScanStatus::Completed, "{:?}", f.message);
+    let summary = f.summary.unwrap();
+    assert_eq!(summary.scanned, 9);
+    assert_eq!(summary.groups, 1);
+    assert_eq!(summary.duplicates, 4);
+
+    let r = b.results().unwrap();
+    let qid = r.query_file_id.expect("a match");
+    assert_eq!(
+        r.query_image.as_deref().map(|p| p.to_lowercase()),
+        Some(query.to_string_lossy().to_lowercase())
+    );
+    let g = groups(&r);
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0][0], "search.jpg");
+    let mut found = g[0][1..].to_vec();
+    found.sort();
+    assert_eq!(found, GROUP_A.map(String::from).to_vec(), "{g:?}");
+    assert!(
+        found.contains(&"a4_half.png".to_string()),
+        "the resized copy"
+    );
+    for n in common::UNRELATED.iter().chain(GROUP_B.iter()) {
+        assert!(!found.iter().any(|f| f == n), "{n} must not match");
+    }
+    let id = ids(&r);
+    assert_eq!(id["search.jpg"], qid);
+    assert_eq!(r.groups[0].members[0].file_id, qid);
+    assert!(r.groups[0].members[0].reference);
+
+    // Auto-select: every match, never the search image, whatever the rule.
+    for rule in [
+        KeepRule::HighestResolution,
+        KeepRule::LargestFile,
+        KeepRule::Oldest,
+    ] {
+        let mut sel = b.auto_select(rule, None);
+        sel.sort();
+        let mut want: Vec<u32> = GROUP_A.iter().map(|n| id[*n]).collect();
+        want.sort();
+        assert_eq!(sel, want, "{rule:?}");
+    }
+
+    // The search image is never deleted.
+    let before = std::fs::read(&query).unwrap();
+    let rep = b.delete_files(&[qid]).unwrap();
+    assert!(rep.deleted.is_empty(), "{rep:?}");
+    assert_eq!(rep.refused.len(), 1, "{rep:?}");
+    assert_eq!(rep.refused[0].file_id, qid);
+    assert_eq!(rep.refused[0].reason, "the search image is kept");
+    assert_eq!(rep.undo_depth, 0);
+    assert_eq!(std::fs::read(&query).unwrap(), before);
+
+    // Deleting a match (with the search image in the same call) and undo.
+    let a2 = id["a2_copy.jpg"];
+    let a2_bytes = std::fs::read(fx.images.join("a2_copy.jpg")).unwrap();
+    let rep = b.delete_files(&[a2, qid]).unwrap();
+    assert_eq!(rep.deleted, vec![a2], "{rep:?}");
+    assert_eq!(rep.refused.len(), 1);
+    assert!(query.is_file());
+    assert!(!fx.images.join("a2_copy.jpg").exists());
+    let recycled = b.undo_top_ids();
+    let r2 = b.results().unwrap();
+    assert_eq!(r2.query_file_id, Some(qid));
+    assert_eq!(r2.groups[0].members.len(), 4);
+    assert_eq!(r2.groups[0].members[0].file_id, qid);
+    let un = b.undo_delete().unwrap();
+    assert_eq!(un.restored, vec![a2], "{un:?}");
+    assert_eq!(
+        std::fs::read(fx.images.join("a2_copy.jpg")).unwrap(),
+        a2_bytes
+    );
+    let bin = dupshell::recycle_bin_ids().unwrap();
+    assert!(recycled.iter().all(|r| !bin.contains(r)));
+    assert_eq!(b.results().unwrap().groups[0].members.len(), 5);
+
+    // A duplicate scan afterwards has no query fields.
+    assert_eq!(scan(&b, &fx.images).status, ScanStatus::Completed);
+    let r3 = b.results().unwrap();
+    assert_eq!((r3.query_image, r3.query_file_id), (None, None));
+    assert_eq!(r3.groups.len(), 2);
+}
+
+#[test]
+fn drop_image_resolution_and_picked_previews() {
+    let fx = fixture();
+    let b = Arc::new(Backend::new(AppPaths::in_dir(&fx.appdata)));
+    let txt = fx.images.join("notes.txt");
+    std::fs::write(&txt, b"not an image").unwrap();
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let a1 = fx.images.join("a1_original.jpg");
+    let b1 = fx.images.join("b1_original.png");
+
+    // A folder, a .txt file and a missing image are skipped; the first image wins.
+    let picked = b
+        .resolve_drop_image(&[
+            s(&fx.images),
+            s(&txt),
+            s(&fx.images.join("missing.jpg")),
+            s(&a1),
+            s(&b1),
+        ])
+        .expect("an image");
+    assert_eq!(picked.path.to_lowercase(), s(&a1).to_lowercase());
+    assert_eq!(picked.name, "a1_original.jpg");
+    assert_eq!(picked.folder.to_lowercase(), s(&fx.images).to_lowercase());
+    assert!(b.resolve_drop_image(&[s(&fx.images), s(&txt)]).is_none());
+    assert!(b.resolve_drop_image(&[]).is_none());
+    let json = serde_json::to_value(&picked).unwrap();
+    let mut keys: Vec<&String> = json.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["folder", "name", "path", "token"]);
+
+    // The preview of the picked image.
+    let tok = picked.token;
+    let t = b.thumb_now(&format!("/picked/{tok}"), Some("w=200"));
+    assert_eq!((t.status, t.content_type), (200, "image/jpeg"));
+    assert_eq!(&t.body[..3], &[0xFF, 0xD8, 0xFF]);
+    assert!(t.immutable);
+    let again = b.thumb_now(&format!("/picked/{tok}"), Some("w=256"));
+    assert_eq!(again.body, t.body);
+    assert_eq!(
+        b.thumb_now(&format!("/picked/{}", tok + 1000), Some("w=200"))
+            .status,
+        404
+    );
+    assert_eq!(b.thumb_now(&format!("/picked/{tok}"), None).status, 404);
+    assert_eq!(b.thumb_now("/picked/C:%5Cx.jpg", Some("w=200")).status, 404);
+
+    // Tokens are unique, from the scan id counter; a scan id is no token.
+    let other = b.register_picked(&b1);
+    assert!(other.token > tok);
+    let t = b.thumb_now(&format!("/picked/{}", other.token), Some("w=200"));
+    // An opaque PNG gets a JPEG thumbnail (DESIGN 10).
+    assert_eq!((t.status, t.content_type), (200, "image/jpeg"));
+    assert_ne!(t.body, again.body);
+    let f = scan(&b, &fx.images);
+    assert!(f.scan_id > other.token);
+    assert_eq!(
+        b.thumb_now(&format!("/picked/{}", f.scan_id), Some("w=200"))
+            .status,
+        404
+    );
+
+    // An undecodable file with an image extension: 415.
+    let fake = fx.images.join("broken.jpg");
+    std::fs::write(&fake, b"this is no jpeg").unwrap();
+    let p = b.register_picked(&fake);
+    assert_eq!(
+        b.thumb_now(&format!("/picked/{}", p.token), Some("w=200"))
+            .status,
+        415
+    );
+
+    // Only the newest PICKED_CAP tokens stay valid.
+    let first = b.register_picked(&a1);
+    for _ in 0..dupapp::backend::PICKED_CAP {
+        b.register_picked(&a1);
+    }
+    assert_eq!(
+        b.thumb_now(&format!("/picked/{}", first.token), Some("w=200"))
+            .status,
+        404
+    );
 }

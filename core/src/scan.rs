@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use crate::cache::{Cache, LookupKey, StoreRow, cache_key};
-use crate::discover::{DiscoveredFile, discover};
+use crate::discover::{DiscoveredFile, discover, mtime_ns};
 use crate::group::{FileRecord, GroupProgress, finalize, group_files};
 use crate::index::Tuning;
 use crate::model::{
-    Fingerprint, Phase, ScanError, ScanFinished, ScanProgress, ScanRequest, ScanResult, ScanStatus,
-    Summary,
+    FileEntry, Fingerprint, Group, Phase, ScanError, ScanFinished, ScanProgress, ScanRequest,
+    ScanResult, ScanStatus, Summary,
 };
+use crate::query::match_query;
 use crate::similarity::Params;
 
 /// Computes the fingerprint of one file. `Err` means the file could not be
@@ -53,12 +54,21 @@ pub struct ScanOptions {
     pub progress_interval: Duration,
     /// Most errors kept in the result.
     pub max_errors: usize,
+    /// Find by image: the search image. `None`: find duplicates.
+    pub query_image: Option<PathBuf>,
 }
 
 impl ScanOptions {
-    /// Options from a `start_scan` request, with default tuning.
+    /// Options from a `start_scan` request, with default tuning. A blank
+    /// `query_image` is a duplicate scan.
     pub fn from_request(scan_id: u64, r: &ScanRequest) -> Self {
         Self {
+            query_image: r
+                .query_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(PathBuf::from),
             scan_id,
             folders: r.folders.clone(),
             recursive: r.recursive,
@@ -245,8 +255,20 @@ fn scan_inner(
         skipped: 0,
     };
 
-    // 1. Discover.
+    // 0. Find by image: the search image first (not through the cache).
     rep.phase(Phase::Discovering, 0, None);
+    let query = match &o.query_image {
+        Some(q) => match fingerprint_query(q, fingerprinter) {
+            Ok(r) => Some(r),
+            Err(m) => return ScanOutcome::Failed(m),
+        },
+        None => None,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return ScanOutcome::Cancelled;
+    }
+
+    // 1. Discover.
     let folders: Vec<PathBuf> = o.folders.iter().map(PathBuf::from).collect();
     let disc = discover(&folders, o.recursive, cancel, &mut |n, p| {
         rep.emit(false, n, None, Some(p))
@@ -360,46 +382,33 @@ fn scan_inner(
         })
         .collect();
     let params = Params::new(o.min_match, o.match_transforms);
-    let gp = GroupProgress::default();
-    let searchable = records.iter().filter(|r| r.fp.decodable).count() as u64;
-    rep.phase(Phase::Comparing, 0, Some(searchable));
-    let mut grouped = None;
-    std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            in_pool(pool, || {
-                group_files(&records, &params, &o.tuning, cancel, &gp)
-            })
-        });
-        let mut linking = false;
-        while !handle.is_finished() {
-            std::thread::park_timeout(o.progress_interval.min(Duration::from_millis(50)));
-            if !linking && gp.linking.load(Ordering::Relaxed) {
-                linking = true;
-                rep.phase(Phase::Grouping, 0, None);
-            } else if !linking {
-                let d = gp.searched.load(Ordering::Relaxed) as u64;
-                rep.emit(false, d.min(searchable), Some(searchable), None);
+    let (entries, groups, query_file_id) = match &query {
+        // Find by image: every file vs the search image only, linear.
+        Some(q) => {
+            rep.phase(Phase::Comparing, 0, Some(records.len() as u64));
+            let m = match_query(q, &records, &params);
+            if cancel.load(Ordering::Relaxed) {
+                return ScanOutcome::Cancelled;
             }
-        }
-        grouped = Some(handle.join());
-        if !linking {
             rep.phase(Phase::Grouping, 0, None);
+            (m.files, m.groups, m.query_file_id)
         }
-    });
-    let (drafts, _stats) = match grouped {
-        Some(Ok(Ok(g))) => g,
-        Some(Ok(Err(_))) => return ScanOutcome::Cancelled,
-        Some(Err(e)) => return ScanOutcome::Failed(panic_text(e.as_ref())),
-        None => return ScanOutcome::Failed("grouping did not run".into()),
+        None => match compare_and_group(o, &records, &params, cancel, pool, &mut rep) {
+            Ok((entries, groups)) => (entries, groups, None),
+            Err(outcome) => return *outcome,
+        },
     };
-    if cancel.load(Ordering::Relaxed) {
-        return ScanOutcome::Cancelled;
-    }
-    let (entries, groups) = finalize(&records, &drafts);
 
     // 5. Result.
     fp_errors.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut errors = disc.errors;
+    let mut errors = Vec::new();
+    if let Some(q) = query.as_ref().filter(|q| !q.fp.decodable) {
+        errors.push(ScanError {
+            path: q.path.clone(),
+            message: "The search image could not be decoded. Only exact copies are found.".into(),
+        });
+    }
+    errors.extend(disc.errors);
     errors.extend(fp_errors);
     let error_count = errors.len() as u64;
     errors.truncate(o.max_errors);
@@ -427,8 +436,79 @@ fn scan_inner(
         errors,
         error_count,
         undo_depth: 0,
+        query_image: query.map(|q| q.path),
+        query_file_id,
         stale_matches: 0,
     })
+}
+
+/// Fingerprints the search image of a find-by-image scan. The path is made
+/// canonical the way discovery makes its roots canonical, so the search
+/// image found again inside a folder has the same normalised path.
+fn fingerprint_query(q: &Path, fingerprinter: &dyn Fingerprinter) -> Result<FileRecord, String> {
+    let fail = |m: String| format!("The search image could not be read: {}: {m}", display(q));
+    let path = dunce::canonicalize(q).map_err(|e| fail(e.to_string()))?;
+    let md = std::fs::metadata(&path).map_err(|e| fail(e.to_string()))?;
+    if !md.is_file() {
+        return Err(fail("not a file".into()));
+    }
+    let fp = catch_unwind(AssertUnwindSafe(|| fingerprinter.fingerprint(&path)))
+        .unwrap_or_else(|e| Err(format!("decoder failure: {}", panic_text(e.as_ref()))))
+        .map_err(fail)?;
+    Ok(FileRecord {
+        path: display(&path),
+        size: md.len(),
+        mtime_ns: mtime_ns(&md),
+        fp,
+    })
+}
+
+/// Step 4 of a duplicate scan: candidate search and grouping, with the
+/// Comparing and Grouping phases. `Err` is the outcome to return (boxed: it is large).
+fn compare_and_group(
+    o: &ScanOptions,
+    records: &[FileRecord],
+    params: &Params,
+    cancel: &AtomicBool,
+    pool: Option<&rayon::ThreadPool>,
+    rep: &mut Reporter<'_>,
+) -> Result<(Vec<FileEntry>, Vec<Group>), Box<ScanOutcome>> {
+    let gp = GroupProgress::default();
+    let searchable = records.iter().filter(|r| r.fp.decodable).count() as u64;
+    rep.phase(Phase::Comparing, 0, Some(searchable));
+    let mut grouped = None;
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            in_pool(pool, || {
+                group_files(records, params, &o.tuning, cancel, &gp)
+            })
+        });
+        let mut linking = false;
+        while !handle.is_finished() {
+            std::thread::park_timeout(o.progress_interval.min(Duration::from_millis(50)));
+            if !linking && gp.linking.load(Ordering::Relaxed) {
+                linking = true;
+                rep.phase(Phase::Grouping, 0, None);
+            } else if !linking {
+                let d = gp.searched.load(Ordering::Relaxed) as u64;
+                rep.emit(false, d.min(searchable), Some(searchable), None);
+            }
+        }
+        grouped = Some(handle.join());
+        if !linking {
+            rep.phase(Phase::Grouping, 0, None);
+        }
+    });
+    let (drafts, _stats) = match grouped {
+        Some(Ok(Ok(g))) => g,
+        Some(Ok(Err(_))) => return Err(Box::new(ScanOutcome::Cancelled)),
+        Some(Err(e)) => return Err(Box::new(ScanOutcome::Failed(panic_text(e.as_ref())))),
+        None => return Err(Box::new(ScanOutcome::Failed("grouping did not run".into()))),
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Box::new(ScanOutcome::Cancelled));
+    }
+    Ok(finalize(records, &drafts))
 }
 
 #[cfg(test)]
@@ -505,6 +585,7 @@ mod tests {
                 min_match: 90,
                 match_transforms: false,
                 use_cache: true,
+                query_image: None,
             },
         )
     }
@@ -758,6 +839,180 @@ mod tests {
                 .iter()
                 .filter(|e| e.1.phase == Phase::Discovering)
                 .all(|e| e.1.total.is_none())
+        );
+    }
+
+    /// Options of a find-by-image scan of `root` for `query`.
+    fn query_opts(root: &Path, query: &Path) -> ScanOptions {
+        let mut o = opts(root);
+        o.query_image = Some(query.to_path_buf());
+        o
+    }
+
+    fn names_of(r: &ScanResult) -> Vec<String> {
+        r.groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .map(|m| {
+                r.files
+                    .iter()
+                    .find(|f| f.id == m.file_id)
+                    .unwrap()
+                    .name
+                    .clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn find_by_image_matches_the_search_image_only() {
+        let (_t, root) = library();
+        let q = tempfile::tempdir().unwrap();
+        let qpath = dunce::canonicalize(q.path()).unwrap().join("search.jpg");
+        fs::write(&qpath, "1000 2000").unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let cache = Cache::open(&db.path().join("fp.sqlite3"), 1);
+        let fake = Fake::new();
+        let mut events = Vec::new();
+        let r = completed(run_scan(
+            &query_opts(&root, &qpath),
+            &fake,
+            Some(&cache),
+            &AtomicBool::new(false),
+            &mut |p| events.push(p.phase),
+        ));
+        // 7 folder files plus the search image; the search image is not cached.
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 8);
+        assert_eq!(cache.count(), 6);
+        assert_eq!(
+            names_of(&r),
+            vec!["search.jpg", "one.jpg", "one_copy.jpg", "near.png"]
+        );
+        let g = &r.groups[0];
+        assert_eq!(r.groups.len(), 1);
+        assert!(g.members[0].reference);
+        assert_eq!(r.query_file_id, Some(g.members[0].file_id));
+        assert_eq!(r.query_image.as_deref(), Some(&*qpath.to_string_lossy()));
+        assert!(g.members[1].exact && g.members[2].exact && !g.members[3].exact);
+        assert_eq!(r.summary.groups, 1);
+        assert_eq!(r.summary.duplicates, 3);
+        assert_eq!(r.summary.scanned, 7);
+        assert_eq!(r.summary.reclaimable, 9 + 9 + 9);
+        assert_eq!(r.error_count, 1, "bad.jpg only");
+        events.dedup();
+        assert_eq!(
+            events,
+            vec![
+                Phase::Discovering,
+                Phase::Fingerprinting,
+                Phase::Comparing,
+                Phase::Grouping
+            ]
+        );
+
+        // The search image inside the folder is the search image: one entry.
+        let inside = root.join("a").join("one.jpg");
+        let r = completed(run_scan(
+            &query_opts(&root, &inside),
+            &Fake::new(),
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        ));
+        assert_eq!(names_of(&r), vec!["one.jpg", "one_copy.jpg", "near.png"]);
+        assert_eq!(r.files.len(), 3);
+
+        // Nothing matches: no group, no files, no query file id.
+        let lone = q.path().join("lone.jpg");
+        fs::write(&lone, "123456789 987654321").unwrap();
+        let r = completed(run_scan(
+            &query_opts(&root, &lone),
+            &Fake::new(),
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        ));
+        assert!(r.groups.is_empty() && r.files.is_empty());
+        assert_eq!(r.query_file_id, None);
+        assert!(r.query_image.is_some());
+        assert_eq!(r.summary.groups, 0);
+        assert_eq!(r.summary.duplicates, 0);
+    }
+
+    #[test]
+    fn unreadable_search_image_fails_the_scan() {
+        let (_t, root) = library();
+        let q = tempfile::tempdir().unwrap();
+        let bad = q.path().join("bad.jpg");
+        fs::write(&bad, "error").unwrap();
+        let out = run_scan(
+            &query_opts(&root, &bad),
+            &Fake::new(),
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let want = format!(
+            "The search image could not be read: {}: unreadable",
+            bad.to_string_lossy()
+        );
+        assert_eq!(out, ScanOutcome::Failed(want));
+        assert_eq!(out.finished(9).status, ScanStatus::Failed);
+        // A missing file fails the same way.
+        let missing = q.path().join("missing.jpg");
+        match run_scan(
+            &query_opts(&root, &missing),
+            &Fake::new(),
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        ) {
+            ScanOutcome::Failed(m) => assert!(
+                m.starts_with(&format!(
+                    "The search image could not be read: {}: ",
+                    missing.to_string_lossy()
+                )),
+                "{m}"
+            ),
+            other => panic!("expected failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn undecodable_search_image_finds_exact_copies_and_reports_it() {
+        let (_t, root) = library();
+        let inside = root.join("c").join("x.heic");
+        let r = completed(run_scan(
+            &query_opts(&root, &inside),
+            &Fake::new(),
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        ));
+        assert_eq!(names_of(&r), vec!["x.heic", "x2.heic"]);
+        assert_eq!(r.error_count, 2);
+        assert_eq!(r.errors[0].path, inside.to_string_lossy());
+        assert_eq!(
+            r.errors[0].message,
+            "The search image could not be decoded. Only exact copies are found."
+        );
+    }
+
+    #[test]
+    fn blank_query_image_is_a_duplicate_scan() {
+        let mut req = ScanRequest {
+            folders: vec!["C:\\x".into()],
+            recursive: true,
+            min_match: 90,
+            match_transforms: false,
+            use_cache: true,
+            query_image: Some("   ".into()),
+        };
+        assert_eq!(ScanOptions::from_request(1, &req).query_image, None);
+        req.query_image = Some(" C:\\q.jpg ".into());
+        assert_eq!(
+            ScanOptions::from_request(1, &req).query_image,
+            Some(PathBuf::from("C:\\q.jpg"))
         );
     }
 

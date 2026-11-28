@@ -63,6 +63,23 @@ const app = {
   },
   selectFolder(i) { set({ selectedFolder: i }); },
 
+  // ---------- mode and the search image (session state only, not in Settings) ----------
+  setMode(mode) {
+    if (state.scanning) return;
+    set({ mode: mode === "image" ? "image" : "dup" });
+  },
+  async pickImage() {
+    if (state.scanning) return;
+    try {
+      const p = await api.pickImage();
+      if (p) set({ query: p, mode: "image" });
+    } catch (e) { toast({ kind: "error", text: `Could not open the image dialog: ${errText(e)}` }); }
+  },
+  clearImage() {
+    if (state.scanning) return;
+    set({ query: null });
+  },
+
   async clearCache() {
     try {
       const c = await api.clearCache();
@@ -74,9 +91,11 @@ const app = {
   // ---------- scan ----------
   async startScan() {
     if (state.scanning || !state.folders.length) return;
+    const byImage = state.mode === "image";
+    if (byImage && !state.query) return;
     saveSettings.flush();
     try {
-      await api.startScan(state.folders.slice(), state.settings);
+      await api.startScan(state.folders.slice(), state.settings, byImage ? state.query.path : null);
       state.ticked.clear();
       // the previous results stay in the backend until this scan completes
       set({ scanning: true, results: null, filter: "", focus: null, lastSummary: null });
@@ -114,9 +133,14 @@ async function onFinished(f) {
   if (f.status === "completed") {
     try {
       set({ lastSummary: f.summary });
-      await loadResults();
+      const r = await loadResults();
       const s = f.summary;
-      if (s) {
+      if (s && r?.query) {
+        const name = r.query.name;
+        toast({ kind: "success", text: s.duplicates
+          ? `Found ${plural(s.duplicates, "match", "matches")} for ${name} in ${plural(s.scanned, "image", "images")}. ${formatSize(s.reclaimable)} can be freed.`
+          : `No matches for ${name} in ${plural(s.scanned, "image", "images")}. The search took ${formatDuration(s.elapsedMs / 1000)}.` });
+      } else if (s) {
         toast({ kind: "success", text: s.groups
           ? `Found ${plural(s.groups, "group", "groups")} with ${plural(s.duplicates, "duplicate", "duplicates")} in ${plural(s.scanned, "image", "images")}. ${formatSize(s.reclaimable)} can be freed.`
           : `No duplicates in ${plural(s.scanned, "image", "images")}. The scan took ${formatDuration(s.elapsedMs / 1000)}.` });
@@ -141,12 +165,35 @@ function installDrop() {
     veil.hidden = true;
     if (p.type !== "drop" || !p.paths?.length) return;
     if (state.scanning) { toast({ text: "Wait for the scan to finish, then drop the folders again." }); return; }
+    if (state.mode === "image") { await dropByImage(p.paths); return; }
     try {
       const dirs = await api.resolveDrop(p.paths);
       const n = app.addFolders(dirs);
       toast({ text: n ? `Added ${plural(n, "folder", "folders")}.` : "These folders are already in the list." });
     } catch (e) { toast({ kind: "error", text: `Could not add the dropped items: ${errText(e)}` }); }
   });
+}
+
+// Find by image: the first dropped image becomes the search image; only the
+// dropped folders themselves are added (an image file never adds its folder).
+// resolve_drop keeps a dropped folder as it is and turns a file into its
+// folder, so a folder is a result that equals one of the dropped paths.
+const normPath = (s) => s.replace(/[\\/]+$/, "").toLowerCase();
+async function dropByImage(paths) {
+  const said = [];
+  try {
+    const img = await api.resolveDropImage(paths);
+    const rest = img ? paths.filter((x) => normPath(x) !== normPath(img.path)) : paths;
+    if (img) { set({ query: img }); said.push(`Searching for ${img.name}.`); }
+    if (rest.length) {
+      const dropped = new Set(rest.map(normPath));
+      const dirs = (await api.resolveDrop(rest)).filter((d) => dropped.has(normPath(d)));
+      const n = app.addFolders(dirs);
+      if (n) said.push(`Added ${plural(n, "folder", "folders")}.`);
+      else if (dirs.length) said.push("These folders are already in the list.");
+    }
+    toast({ text: said.length ? said.join(" ") : "Drop one image to search for, or folders to search in." });
+  } catch (e) { toast({ kind: "error", text: `Could not use the dropped items: ${errText(e)}` }); }
 }
 
 function fillIcons() {
@@ -172,7 +219,10 @@ async function boot() {
   api.setWindowTheme(st.settings.theme).catch(() => {});
   api.setSort(st.settings.groupSort);
   $("#app-version").textContent = st.appVersion ? `Version ${st.appVersion}` : "";
-  set({ appVersion: st.appVersion, settings: st.settings, cache: st.cache, scanning: false, folders: [], selectedFolder: -1 });
+  // the mode is "Find duplicates" at each launch; a mock switch may start elsewhere
+  const ms = isMock ? await api.mockStart() : null;
+  set({ appVersion: st.appVersion, settings: st.settings, cache: st.cache, scanning: false, folders: [], selectedFolder: -1,
+    mode: ms?.mode === "image" ? "image" : "dup", query: ms?.query || null });
   initSidebar(app);
   results = initResults(app);
   initPanels(app);

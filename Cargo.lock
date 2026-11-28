@@ -1003,7 +1003,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dupapp"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "dirs",
  "dupcore",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "dupcore"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "dunce",
  "rayon",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "dupimg"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "blake3",
  "fast_image_resize",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "dupshell"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "windows",
  "windows-core",

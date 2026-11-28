@@ -9,7 +9,14 @@ Protocol: the Tauri API is there and the UI is not in mock mode, no CSP
 violation, start_scan and its scan-finished, get_results has 2 groups, a
 thumbnail is served as a JPEG, the UI shows the groups, a screenshot to
 probe\\out\\app_smoke.png, and delete_files + undo_delete checked on disk.
-Then WM_CLOSE, a kill after 5 s, and the temp folder is deleted. When every
+Then find by image: resolve_drop_image, the picked preview over
+thumb.localhost/picked/<token> (and 404 for an unknown token), the UI's
+"Find by image" mode (#mode-image, #query-sec, the scan button text), a
+start_scan with queryImage = a1_original.jpg whose result is GROUP_A with
+the search image first, the UI showing that one group (no tick on the search
+image), a screenshot to probe\\out\\app_smoke_query.png (never copied to
+docs), and delete_files refusing the search image while a2_copy.jpg is
+recycled and restored by undo_delete. Then WM_CLOSE, a kill after 5 s, and the temp folder is deleted. When every
 step passed and the page text shows no path under the user's profile, the
 capture is copied to docs\\screenshot.png (the pictures live under
 C:\\Windows\\Temp for this, when that folder is writable).
@@ -39,7 +46,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "dist", "DuplicateImageFinderV2.exe")
 OUT = os.path.join(ROOT, "probe", "out")
 DOCS_SHOT = os.path.join(ROOT, "docs", "screenshot.png")
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 PORT = 9341
 # The UI shows full folder paths and docs\screenshot.png is public, so the
 # pictures go under a temp base whose path holds no user name.
@@ -490,7 +497,171 @@ def drive(proc: subprocess.Popen, images: str) -> None:
     )
     left = bin_items_under(images)
     step("nothing left in the Recycle Bin", not left, json.dumps(left))
+
+    by_image(cdp, images, request)
     cdp.ws.close()
+
+
+def picked_load(cdp: Cdp, url: str) -> tuple[bool, int | None, str | None]:
+    """Loads a picked preview the way the UI does, through an <img>: the CSP
+    has no thumb.localhost in connect-src, so fetch() would be blocked.
+    Returns (loaded, HTTP status, content type) from the CDP network events."""
+    loaded = cdp.eval(
+        "new Promise(res => { const i = new Image();"
+        " i.onload = () => res(i.naturalWidth > 0); i.onerror = () => res(false);"
+        f" i.src = {json.dumps(url)}; }})",
+        30,
+    )
+    cdp.pump(0.5)
+    hit = [
+        e["params"]["response"]
+        for e in cdp.events
+        if e["method"] == "Network.responseReceived" and e["params"]["response"]["url"] == url
+    ]
+    if not hit:
+        return bool(loaded), None, None
+    hdrs = {k.lower(): v for k, v in hit[-1].get("headers", {}).items()}
+    return bool(loaded), hit[-1]["status"], hdrs.get("content-type") or hit[-1].get("mimeType")
+
+
+def by_image(cdp: Cdp, images: str, request: dict) -> None:
+    """Find by image, through the real UI where it can be driven."""
+    a1 = os.path.join(images, "a1_original.jpg")
+
+    picked = invoke(cdp, "resolve_drop_image", {"paths": [images, a1]})
+    ok = (
+        isinstance(picked, dict)
+        and str(picked.get("path", "")).lower().endswith("a1_original.jpg")
+        and isinstance(picked.get("token"), int)
+    )
+    step("resolve_drop_image", ok, json.dumps(picked))
+    token = picked.get("token") if ok else 0
+
+    url = f"http://thumb.localhost/picked/{token}?w=256"
+    loaded, status, ctype = picked_load(cdp, url)
+    bad = f"http://thumb.localhost/picked/{token + 100000}?w=256"
+    bad_loaded, bad_status, _ = picked_load(cdp, bad)
+    step(
+        "picked thumbnail",
+        loaded and status == 200 and str(ctype).startswith("image/")
+        and not bad_loaded and bad_status == 404,
+        f"loaded via <img> (CSP connect-src has no thumb.localhost): {status} {ctype}; "
+        f"unknown token: loaded {bad_loaded}, {bad_status}",
+    )
+
+    # The UI's mode switch; no search image is chosen in the UI (that needs
+    # the native dialog or a real drop), so the scan button asks for one.
+    cdp.eval("document.getElementById('mode-image').click(); true")
+    time.sleep(0.3)
+    ui = cdp.eval(
+        "(() => { const s = document.getElementById('query-sec'),"
+        " q = document.getElementById('query-slot'), b = document.getElementById('scan-btn');"
+        " return { secHidden: s.hidden, slotShown: !!(q.offsetWidth || q.offsetHeight),"
+        " text: b.textContent.trim(), disabled: b.disabled }; })()"
+    )
+    step(
+        "by-image mode shows the image slot",
+        ui and not ui["secHidden"] and ui["slotShown"]
+        and ui["text"] == "Choose an image" and ui["disabled"],
+        json.dumps(ui),
+    )
+
+    cdp.eval("window.__smokeFinished = null; true")
+    q_request = dict(request, queryImage=a1)
+    started = invoke(cdp, "start_scan", {"request": q_request})
+    fin = cdp.wait_for("window.__smokeFinished", 120, "scan-finished (by image)")
+    res = invoke(cdp, "get_results")
+    names = {f["id"]: f["name"] for f in res["files"]}
+    qid = res.get("queryFileId")
+    groups = res.get("groups", [])
+    detail = json.dumps(
+        {
+            "status": fin.get("status"),
+            "queryImage": res.get("queryImage"),
+            "queryFileId": qid,
+            "groups": [[(names.get(m["fileId"]), m.get("reference")) for m in g["members"]] for g in groups],
+        }
+    )[:400]
+    ok = (
+        fin.get("scanId") == started.get("scanId")
+        and fin.get("status") == "completed"
+        and str(res.get("queryImage") or "").lower().endswith("a1_original.jpg")
+        and len(groups) == 1
+    )
+    if ok:
+        members = groups[0]["members"]
+        first = members[0]
+        rest = sorted(names[m["fileId"]] for m in members[1:])
+        ok = (
+            first["fileId"] == qid
+            and first.get("reference") is True
+            and names[first["fileId"]] == "a1_original.jpg"
+            and rest == sorted(GROUP_A[1:])
+            and not any(names[m["fileId"]] in GROUP_B for m in members)
+        )
+    step("find by image: matches of a1_original.jpg", ok, detail)
+    ids = {v: k for k, v in names.items()}
+
+    # The UI loads the result itself on scan-finished.
+    try:
+        cdp.wait_for(
+            "document.querySelectorAll('#glist section.group').length === 1"
+            " && document.querySelectorAll('#glist .tile[data-id]').length === 4",
+            20,
+            "by-image group in the UI",
+        )
+    except TimeoutError:
+        pass
+    view = cdp.eval(
+        "(() => { const t = [...document.querySelectorAll('#glist .tile[data-id]')];"
+        " return { groups: document.querySelectorAll('#glist section.group').length,"
+        " tiles: t.map(x => ({ id: +x.dataset.id, tick: !!x.querySelector('.tick') })),"
+        " summary: document.getElementById('summary')?.innerText || '' }; })()"
+    )
+    tiles = view["tiles"] if view else []
+    step(
+        "UI shows the by-image result",
+        bool(view)
+        and view["groups"] == 1
+        and len(tiles) == 4
+        and tiles[0]["id"] == qid
+        and not tiles[0]["tick"]
+        and all(t["tick"] for t in tiles[1:])
+        and "a1_original.jpg" in view["summary"],
+        json.dumps(view)[:400],
+    )
+
+    try:
+        cdp.wait_for("!document.querySelector('.toast')", 10, "toasts gone")
+    except TimeoutError:
+        pass
+    shot = cdp.call("Page.captureScreenshot", {"format": "png"})
+    png = os.path.join(OUT, "app_smoke_query.png")
+    with open(png, "wb") as f:
+        f.write(base64.b64decode(shot["data"]))
+    step("screenshot (by image)", os.path.getsize(png) > 1000, png)
+
+    # The search image is refused; the match goes to the Recycle Bin.
+    a2 = os.path.join(images, "a2_copy.jpg")
+    a2_id = ids.get("a2_copy.jpg")
+    before = sha(a2)
+    rep = invoke(cdp, "delete_files", {"fileIds": [qid, a2_id]})
+    refused = rep.get("refused", [])
+    step(
+        "search image is refused, match is deleted",
+        rep.get("deleted") == [a2_id]
+        and any(r.get("fileId") == qid and r.get("reason") == "the search image is kept" for r in refused)
+        and os.path.exists(a1)
+        and not os.path.exists(a2),
+        json.dumps(rep),
+    )
+    un = invoke(cdp, "undo_delete")
+    left = bin_items_under(images)
+    step(
+        "undo after by-image delete",
+        os.path.exists(a2) and sha(a2) == before and not un["failed"] and not left,
+        json.dumps(un) + f"; left in bin: {json.dumps(left)}",
+    )
 
 
 def bin_items_under(folder: str) -> list[str]:

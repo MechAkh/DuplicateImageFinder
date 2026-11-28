@@ -6,6 +6,8 @@
 // Inside the app (origin tauri.localhost) the mock loads only with ?mock in
 // the URL; without the backend the app shows an error page, never fake data.
 
+import { plural } from "./format.js";
+
 const params = new URLSearchParams(location.search);
 const T = window.__TAURI__;
 const mockAllowed = location.hostname !== "tauri.localhost" || params.has("mock");
@@ -23,6 +25,7 @@ export async function initApi() {
       listen: (name, cb) => T.event.listen(name, (e) => cb(e.payload)),
       onDragDrop: (cb) => T.webview.getCurrentWebview().onDragDropEvent((e) => cb(e.payload)),
       thumbUrl: (scanId, fileId, w) => `http://thumb.localhost/${scanId}/${fileId}?w=${w}`,
+      pickedUrl: (token, w) => `http://thumb.localhost/picked/${token}?w=${w}`,
     };
     return;
   }
@@ -43,6 +46,16 @@ export function errText(e) {
 // `w` is in device pixels: Math.round(cssBox × devicePixelRatio).
 export function thumbUrl(scanId, fileId, w) {
   return backend.thumbUrl(scanId, fileId, Math.max(1, Math.round(w)));
+}
+
+/** The preview of a picked search image (PickedImage.token), before any scan. */
+export function pickedUrl(token, w) {
+  return backend.pickedUrl(token, Math.max(1, Math.round(w)));
+}
+
+/** Mock only: the session state a mock switch starts with ({ mode, query }), else null. */
+export async function mockStart() {
+  return backend.mockStart ? backend.mockStart() : null;
 }
 
 // ---------- settings, app, cache ----------
@@ -76,10 +89,18 @@ export const pickFolders = () => call("pick_folders");
 export async function pickFolder() { const p = await call("pick_folders"); return p.length ? p[0] : null; }
 export const resolveDrop = (paths) => call("resolve_drop", { paths });
 
+// ---------- the search image (find by image) ----------
+/** PickedImage, or null on cancel. */
+export const pickImage = () => call("pick_image");
+/** The first dropped image as a PickedImage, or null. */
+export const resolveDropImage = (paths) => call("resolve_drop_image", { paths });
+
 // ---------- scan ----------
-export function startScan(folders, s) {
+/** queryImage: the search image's path (find by image), or null (find duplicates). */
+export function startScan(folders, s, queryImage = null) {
   return call("start_scan", { request: {
     folders, recursive: s.recursive, minMatch: s.minMatch, matchTransforms: s.matchTransforms, useCache: s.useCache,
+    queryImage: queryImage || null,
   } });
 }
 export const cancelScan = () => call("cancel_scan");
@@ -99,8 +120,13 @@ const SORTS = {
   path: (a, b) => collator.compare(a.members[0].path, b.members[0].path) || a.id - b.id,
 };
 
+const baseName = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
+
 function buildView(r, sort) {
   const files = new Map(r.files.map((f) => [f.id, f]));
+  // find by image: the search image (its path is always there; its file id only while it has matches)
+  const query = r.queryImage ? { path: r.queryImage, name: baseName(r.queryImage), fileId: r.queryFileId ?? null } : null;
+  const refLabel = query ? "the search image" : "the best copy";
   const groups = [];
   let total = 0;
   for (const g of r.groups) {
@@ -108,17 +134,20 @@ function buildView(r, sort) {
     for (const m of g.members) {
       const f = files.get(m.fileId);
       if (!f) continue;
+      const isQuery = !!query && m.fileId === query.fileId;
       members.push({
         id: f.id, path: f.path, name: f.name, folder: f.folder, size: f.size,
         mtime: f.modified / 1000, // format.js takes seconds
         width: f.width, height: f.height, format: f.format, decodable: f.decodable,
         reference: m.reference, exact: m.exact, transform: m.transform || "none",
         similarity: m.match,
-        relation: m.reference ? "reference" : m.exact ? "exact" : "similar",
+        relation: isQuery ? "query" : m.reference ? "reference" : m.exact ? "exact" : "similar",
+        query: isQuery, refLabel,
         bestResolution: false,
       });
     }
     if (members.length < 2) continue;
+    if (query && !members[0].query) continue; // never show matches without their search image
     // "Highest resolution" mark, only when the members differ in resolution
     const px = members.map((m) => m.width * m.height);
     const max = Math.max(...px);
@@ -126,10 +155,18 @@ function buildView(r, sort) {
     const sum = members.reduce((a, m) => a + m.size, 0);
     const reclaimableBytes = sum - members[0].size; // member 0: the reference, or the best copy left
     total += reclaimableBytes;
+    const n = members.length - 1;
     groups.push({
       id: g.id, members, reclaimableBytes,
       minMatch: Math.min(...members.map((m) => m.similarity)),
       allExact: members.every((m) => m.exact),
+      // optional header texts, read by grouplist.js; a duplicate group has none
+      labels: query ? {
+        title: `Matches for ${query.name}`,
+        count: plural(n, "match", "matches"),
+        keep: "Tick all matches",
+        keepTitle: "Tick every match. The search image is never ticked.",
+      } : null,
     });
   }
   groups.sort(SORTS[sort] || SORTS.reclaimable);
@@ -137,6 +174,7 @@ function buildView(r, sort) {
     scanId: r.scanId, folders: r.folders, minMatch: r.minMatch, matchTransforms: r.matchTransforms,
     groups, totalReclaimableBytes: total, summary: r.summary,
     errors: r.errors, errorCount: r.errorCount, undoDepth: r.undoDepth || 0,
+    query,
   };
 }
 

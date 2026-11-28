@@ -216,6 +216,10 @@ pub struct ScanRequest {
     pub match_transforms: bool,
     /// Use the fingerprint cache.
     pub use_cache: bool,
+    /// Find by image: the absolute path of the search image. Absent or
+    /// `null`: find duplicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_image: Option<String>,
 }
 
 /// A scan phase.
@@ -414,6 +418,13 @@ pub struct ScanResult {
     /// Delete batches that Undo can restore now. `run_scan` sets 0; the app
     /// fills it in when it serves `get_results`.
     pub undo_depth: u32,
+    /// Find by image: the search image's path; `None` for a duplicate scan.
+    #[serde(default)]
+    pub query_image: Option<String>,
+    /// Find by image: the file id of the search image (the reference of the
+    /// one group); `None` when nothing matched.
+    #[serde(default)]
+    pub query_file_id: Option<u32>,
     /// Members whose match could not be recomputed against a new reference
     /// in [`crate::select::present_view`] (they keep their old values).
     /// Should stay 0; never serialised.
@@ -497,7 +508,24 @@ mod tests {
                        "matchTransforms": true, "useCache": false});
         let r: ScanRequest = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(r.min_match, 85);
+        // A request without `queryImage` still parses: a duplicate scan.
+        assert_eq!(r.query_image, None);
         same(&r, v);
+    }
+
+    #[test]
+    fn scan_request_with_query_image_json() {
+        let v = json!({"folders": ["C:\\Photos"], "recursive": false, "minMatch": 90,
+                       "matchTransforms": false, "useCache": true,
+                       "queryImage": "C:\\Search\\me.jpg"});
+        let r: ScanRequest = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(r.query_image.as_deref(), Some("C:\\Search\\me.jpg"));
+        same(&r, v);
+        // An explicit null is a duplicate scan too.
+        let v = json!({"folders": ["C:\\Photos"], "recursive": false, "minMatch": 90,
+                       "matchTransforms": false, "useCache": true, "queryImage": null});
+        let r: ScanRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(r.query_image, None);
     }
 
     #[test]
@@ -598,6 +626,8 @@ mod tests {
             }],
             error_count: 1,
             undo_depth: 2,
+            query_image: Some("C:\\Q\\me.jpg".into()),
+            query_file_id: Some(1),
             stale_matches: 0,
         };
         same(
@@ -614,9 +644,20 @@ mod tests {
                             "duplicates": 0, "reclaimable": 0, "elapsedMs": 0},
                 "errors": [{"path": "C:\\x", "message": "denied"}],
                 "errorCount": 1,
-                "undoDepth": 2
+                "undoDepth": 2,
+                "queryImage": "C:\\Q\\me.jpg",
+                "queryFileId": 1
             }),
         );
+        // A duplicate scan serialises both as null.
+        let dup = ScanResult {
+            query_image: None,
+            query_file_id: None,
+            ..r.clone()
+        };
+        let j = serde_json::to_value(&dup).unwrap();
+        assert_eq!(j["queryImage"], Value::Null);
+        assert_eq!(j["queryFileId"], Value::Null);
         same(
             &CacheInfo {
                 entries: 2,

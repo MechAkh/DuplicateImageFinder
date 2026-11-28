@@ -7,6 +7,7 @@ import { L, metricsFor, groupHeight, groupHasCut, tileHeight } from "./layout.js
 import { createTile, setTileTicked, isPlayingIn, stopPlayback } from "./tile.js";
 
 function groupTitle(g) {
+  if (g.labels) return g.labels.title; // optional texts from the adapter (api.js)
   const kinds = new Set(g.members.slice(1).map((m) => m.relation));
   const parts = [];
   if (kinds.has("exact")) parts.push("Exact copies");
@@ -152,13 +153,14 @@ export class GroupList {
     const hasCut = groupHasCut(g);
     const tileH = tileHeight(mx, hasCut);
     const minSim = Math.min(...g.members.map((m) => m.similarity));
-    const keepBest = h("button", { class: "btn quiet small gkeep", type: "button", title: "Tick every file except the Best copy" }, "Keep best only");
+    const lb = g.labels || {};
+    const keepBest = h("button", { class: "btn quiet small gkeep", type: "button", title: lb.keepTitle || "Tick every file except the Best copy" }, lb.keep || "Keep best only");
     keepBest.addEventListener("click", () => this.ctx.keepBest(g));
     const clearBtn = h("button", { class: "btn quiet small gclear", type: "button", title: "Untick every file in this group" }, "Clear");
     clearBtn.addEventListener("click", () => this.ctx.clearGroup(g));
     const head = h("header", { class: "ghead" },
       h("h3", { class: "gtitle", title: groupTitle(g) }, groupTitle(g)),
-      h("span", { class: "gsub" }, plural(g.members.length, "file", "files")),
+      h("span", { class: "gsub" }, lb.count || plural(g.members.length, "file", "files")),
       minSim < 100 ? h("span", { class: "gsub gmatch" }, `lowest match ${formatPercent(minSim)}`) : null,
       h("span", { class: "greclaim" }, h("strong", null, formatSize(g.reclaimableBytes)), h("span", { class: "greclaim-l" }, " reclaimable")),
       h("span", { class: "gactions" }, keepBest, clearBtn));

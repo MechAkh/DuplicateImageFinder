@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -111,6 +111,32 @@ pub struct AppInfo {
     pub cache_path: String,
     /// The settings file.
     pub settings_path: String,
+}
+
+/// One image chosen as the search image (`pick_image`,
+/// `resolve_drop_image`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedImage {
+    /// Full path, no `\\?\` prefix.
+    pub path: String,
+    /// File name.
+    pub name: String,
+    /// Containing folder.
+    pub folder: String,
+    /// For the preview URL `picked/<token>`; valid until the app closes.
+    pub token: u64,
+}
+
+/// Most picked images that keep a preview token (the newest ones).
+pub const PICKED_CAP: usize = 32;
+/// Thumbnail cache budget of the picked-image previews.
+const PICKED_THUMB_BUDGET: usize = 16 * 1024 * 1024;
+
+/// Every image extension of the scan (from `dupcore::discover`), for the
+/// "Images" filter of the `pick_image` dialog.
+pub fn image_extensions() -> Vec<&'static str> {
+    dupcore::discover::image_extensions().collect()
 }
 
 /// A thumbnail response, ready to be turned into HTTP.
@@ -237,6 +263,11 @@ pub struct Backend {
     state: Mutex<State>,
     next_scan_id: AtomicU64,
     thumb_budget: usize,
+    /// Picked search images: token -> path, the newest [`PICKED_CAP`].
+    picked: Mutex<Vec<(u64, PathBuf)>>,
+    /// Thumbnails of the picked images, keyed by the token's low 32 bits
+    /// (tokens of one launch are consecutive, so these are unique).
+    picked_thumbs: Arc<ThumbCache>,
 }
 
 const SCAN_RUNNING: &str = "A scan is running. Wait until it has finished.";
@@ -263,6 +294,15 @@ fn modified_ms(md: &std::fs::Metadata) -> i64 {
         Err(_) => 0,
     };
     ns.div_euclid(1_000_000)
+}
+
+/// Removes a `\\?\` prefix of a local path (not `\\?\UNC\`), so the path is
+/// shown as in the rest of the IPC.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 /// Clears `shell_busy` when a delete or an undo ends, also on a panic.
@@ -304,6 +344,8 @@ impl Backend {
             state: Mutex::new(State::default()),
             next_scan_id: AtomicU64::new(first_id),
             thumb_budget: dupimg::DEFAULT_THUMB_BUDGET,
+            picked: Mutex::new(Vec::new()),
+            picked_thumbs: Arc::new(ThumbCache::new(PICKED_THUMB_BUDGET)),
         }
     }
 
@@ -376,8 +418,22 @@ impl Backend {
         if folders.is_empty() {
             return Err("Add at least one folder to scan.".into());
         }
+        let query_image = request
+            .query_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_string);
+        if let Some(q) = &query_image {
+            match std::fs::metadata(q) {
+                Ok(md) if md.is_file() => {}
+                Ok(md) if md.is_dir() => return Err("Choose an image file to search for.".into()),
+                _ => return Err(format!("The search image was not found: {q}")),
+            }
+        }
         let request = ScanRequest {
             folders,
+            query_image,
             min_match: request.min_match.clamp(70, 100),
             ..request
         };
@@ -560,12 +616,51 @@ impl Backend {
         dupshell::reveal(&self.path_of(file_id)?)
     }
 
+    // ---- search image (find by image) -----------------------------------
+
+    /// Gives `path` a preview token and returns it as a [`PickedImage`]
+    /// (`pick_image`). Only the newest [`PICKED_CAP`] tokens stay valid.
+    pub fn register_picked(&self, path: &Path) -> PickedImage {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = without_verbatim_prefix(path);
+        let shown = path.to_string_lossy().into_owned();
+        let (name, folder) = dupcore::group::name_and_folder(&shown);
+        let token = self.next_scan_id.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.picked.lock().unwrap_or_else(|p| p.into_inner());
+        g.push((token, path));
+        if g.len() > PICKED_CAP {
+            let extra = g.len() - PICKED_CAP;
+            g.drain(..extra);
+        }
+        PickedImage {
+            path: shown,
+            name,
+            folder,
+            token,
+        }
+    }
+
+    /// `resolve_drop_image`: the first path that is an existing file with
+    /// one of the scan's image extensions; `None` when there is none.
+    pub fn resolve_drop_image(&self, paths: &[String]) -> Option<PickedImage> {
+        paths
+            .iter()
+            .map(Path::new)
+            .find(|p| dupcore::discover::is_image_path(p) && p.is_file())
+            .map(|p| self.register_picked(p))
+    }
+
+    fn picked_path(&self, token: u64) -> Option<PathBuf> {
+        let g = self.picked.lock().unwrap_or_else(|p| p.into_inner());
+        g.iter().find(|(t, _)| *t == token).map(|(_, p)| p.clone())
+    }
+
     // ---- delete and undo ---------------------------------------------
 
     /// `delete_files`: Recycle Bin only, one undo batch. Blocks for about
     /// 8 ms per file; call it off the main thread.
     pub fn delete_files(&self, file_ids: &[u32]) -> Result<DeleteReport, String> {
-        let (files, deleted) = {
+        let (files, deleted, query_id) = {
             let mut st = self.lock();
             if st.scan.is_some() {
                 return Err(SCAN_RUNNING.into());
@@ -579,7 +674,8 @@ impl Backend {
                 .as_ref()
                 .map(|c| Arc::clone(&c.files))
                 .unwrap_or_default();
-            (files, st.deleted.clone())
+            let query_id = st.current.as_ref().and_then(|c| c.result.query_file_id);
+            (files, st.deleted.clone(), query_id)
         };
         let _busy = ShellBusy(self);
 
@@ -588,6 +684,14 @@ impl Backend {
         let mut todo: Vec<(u32, PathBuf)> = Vec::new();
         for &id in file_ids {
             if !seen.insert(id) {
+                continue;
+            }
+            if Some(id) == query_id {
+                // Find by image: the search image is never passed to the shell.
+                report.refused.push(Refused {
+                    file_id: id,
+                    reason: "the search image is kept".into(),
+                });
                 continue;
             }
             let Some(meta) = files.get(&id) else {
@@ -759,6 +863,9 @@ impl Backend {
     /// a bad URL, another scan id or an unknown file, 415 for an
     /// undecodable file, the cached image, or a job to render.
     pub fn thumb(&self, path: &str, query: Option<&str>) -> ThumbPlan {
+        if path.starts_with("/picked/") {
+            return self.picked_thumb(path, query);
+        }
         let Some(req) = thumbproto::parse(path, query) else {
             return ThumbPlan::Ready(ThumbReply::not_found());
         };
@@ -788,6 +895,28 @@ impl Backend {
             file_id: req.file_id,
             bucket,
             cache: thumbs,
+        })
+    }
+
+    /// A `picked/<token>` preview: only a path that `pick_image` or
+    /// `resolve_drop_image` returned, by its token; 404 otherwise.
+    fn picked_thumb(&self, path: &str, query: Option<&str>) -> ThumbPlan {
+        let Some(req) = thumbproto::parse_picked(path, query) else {
+            return ThumbPlan::Ready(ThumbReply::not_found());
+        };
+        let Some(file) = self.picked_path(req.token) else {
+            return ThumbPlan::Ready(ThumbReply::not_found());
+        };
+        let bucket = dupimg::bucket(req.w);
+        let key = req.token as u32;
+        if let Some(t) = self.picked_thumbs.get(key, bucket) {
+            return ThumbPlan::Ready(ThumbReply::image(&t));
+        }
+        ThumbPlan::Render(RenderJob {
+            path: file,
+            file_id: key,
+            bucket,
+            cache: Arc::clone(&self.picked_thumbs),
         })
     }
 

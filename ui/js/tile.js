@@ -28,8 +28,9 @@ export function exactMark(cls, text = "Exact copy", title) {
 
 export function relationBadge(m) {
   switch (m.relation) {
+    case "query": return h("span", { class: "badge query", title: "The image you searched for. It is never ticked or deleted." }, "Search image");
     case "reference": return h("span", { class: "badge best", title: "The best copy of this group" }, "Best");
-    case "exact": return exactMark("badge exact", "Exact copy", "Byte-identical to the best copy");
+    case "exact": return exactMark("badge exact", "Exact copy", `Byte-identical to ${m.refLabel || "the best copy"}`);
     case "similar": return h("span", { class: "badge similar" }, `Similar ${formatPercent(m.similarity)}`);
     default: return null;
   }
@@ -57,10 +58,11 @@ export function isPlayingIn() { return false; }
  */
 export function createTile(m, gi, mi, ctx) {
   const { mx } = ctx;
-  const ticked = ctx.ticked(m.id);
+  const ticked = !m.query && ctx.ticked(m.id);
 
   const frame = h("div", { class: "frame" });
-  const tickBox = h("span", { class: "tick", "aria-hidden": "true" }, icon("check", 14));
+  // the search image cannot be ticked: no tick box
+  const tickBox = m.query ? null : h("span", { class: "tick", "aria-hidden": "true" }, icon("check", 14));
   const thumb = h("div", { class: "thumb img", style: { height: `${mx.thumbH}px` } }, frame, relationBadge(m), tickBox);
 
   const boxW = mx.tileW - 2 * L.tileBorder;
@@ -93,7 +95,7 @@ export function createTile(m, gi, mi, ctx) {
       exactMark("chip exact", "Exact copy", "Byte-identical to the other files of this group. This format has no preview."),
       h("span", { class: "chip quiet" }, m.format))
     : h("div", { class: "chips" },
-      turn ? h("span", { class: "chip turn", title: `${turn} compared with the best copy` }, turn) : null,
+      turn ? h("span", { class: "chip turn", title: `${turn} compared with ${m.refLabel || "the best copy"}` }, turn) : null,
       res ? h("span", { class: `chip${m.bestResolution ? " best" : ""}`, title: m.bestResolution ? "Highest resolution in this group" : "Resolution" },
         m.bestResolution ? h("span", { class: "sr" }, "Highest resolution ") : null, res) : null,
       h("span", { class: "chip quiet" }, m.format));
@@ -105,16 +107,16 @@ export function createTile(m, gi, mi, ctx) {
     chips);
 
   const tile = h("div", {
-    class: `tile${ticked ? " ticked" : ""}`,
-    role: "checkbox",
-    "aria-checked": ticked ? "true" : "false",
-    "aria-label": `${m.name}, ${m.folder}, ${formatSize(m.size)}${turn ? `, ${turn}` : ""}${m.decodable ? "" : `, ${m.format}, no preview`}`,
+    class: `tile${ticked ? " ticked" : ""}${m.query ? " query" : ""}`,
+    role: m.query ? "group" : "checkbox",
+    "aria-checked": m.query ? null : ticked ? "true" : "false",
+    "aria-label": `${m.query ? "Search image: " : ""}${m.name}, ${m.folder}, ${formatSize(m.size)}${turn ? `, ${turn}` : ""}${m.decodable ? "" : `, ${m.format}, no preview`}`,
     tabindex: "-1",
     style: { width: `${mx.tileW}px`, height: `${ctx.tileH}px` },
     dataset: { id: String(m.id), g: String(gi), m: String(mi) },
   }, thumb, cap);
 
-  tickBox.addEventListener("click", (e) => { e.stopPropagation(); ctx.focusTile(tile); ctx.toggle(m.id); });
+  tickBox?.addEventListener("click", (e) => { e.stopPropagation(); ctx.focusTile(tile); ctx.toggle(m.id); });
   thumb.addEventListener("click", (e) => { if (!e.target.closest(".tick")) ctx.focusTile(tile); });
   cap.addEventListener("click", () => ctx.focusTile(tile));
   tile.addEventListener("dblclick", (e) => {
@@ -131,6 +133,7 @@ export function createTile(m, gi, mi, ctx) {
 }
 
 export function setTileTicked(tile, on) {
+  if (tile.classList.contains("query")) return; // the search image is never ticked
   tile.classList.toggle("ticked", on);
   tile.setAttribute("aria-checked", on ? "true" : "false");
 }

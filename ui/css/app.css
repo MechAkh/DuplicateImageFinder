@@ -348,3 +348,28 @@ select option { background: var(--surface); color: var(--text); }
 .thumb.img .badge { max-width: calc(100% - 50px); overflow: hidden; text-overflow: ellipsis; }
 .thumb.img .badge.exact { display: flex; }
 .ex-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* find by image: the mode control, the search image slot, its tile and summary */
+.mode-sec { padding-top: 6px; padding-bottom: 14px; }
+.mode-seg span { font-size: 13px; padding: 7px 8px; }
+.qslot { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--bg); }
+.qslot.empty { display: block; padding: 4px; }
+.qslot-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 92px; padding: 12px; text-align: center; color: var(--text-3); font-size: 12px; border: 1px dashed var(--border-strong); border-radius: var(--r); }
+.qthumb { position: relative; flex: none; width: 84px; height: 63px; border-radius: var(--r-sm); overflow: hidden; background: var(--thumb-empty); display: grid; place-items: center; }
+.qthumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.qthumb.loading img { opacity: 0; }
+.qthumb .ph { padding: 0 4px; gap: 2px; font-size: 11px; max-width: 100%; }
+.qthumb .ph b { font-size: 12px; }
+.qinfo { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.qname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qfolder { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* the search image: an accent ring and an accent mark, never a tick box */
+.badge.query { background: var(--accent); color: var(--on-accent); }
+.tile.query { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.tile.query:hover { border-color: var(--accent); }
+.thumb.img .badge.query { max-width: calc(100% - 16px); }
+.q-sum { min-width: 0; }
+.q-name { display: inline-block; max-width: 36ch; vertical-align: bottom; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.q-title { overflow-wrap: anywhere; }
+.hero-actions { justify-content: center; gap: 10px; }
+.hero .btn .ico { color: inherit; } /* the hero's accent icon rule made the plus invisible on the accent button */

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dupapp::backend::{
-    AppInfo, Backend, DeleteReport, RestoreReport, ScanEvents, ScanStarted, ThumbPlan, ThumbReply,
+    AppInfo, Backend, DeleteReport, PickedImage, RestoreReport, ScanEvents, ScanStarted, ThumbPlan,
+    ThumbReply,
 };
 use dupapp::paths::AppPaths;
 use dupapp::thumbproto::LifoPool;
@@ -104,6 +105,33 @@ async fn resolve_drop(paths: Vec<String>) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || dupcore::resolve_drop(&paths))
         .await
         .map_err(|e| format!("internal error: {e}"))
+}
+
+#[tauri::command]
+async fn pick_image(window: WebviewWindow, b: B<'_>) -> Result<Option<PickedImage>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let extensions = dupapp::backend::image_extensions();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Choose the image to search for")
+        .add_filter("Images", &extensions)
+        .add_filter("All files", &["*"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| format!("internal error: {e}"))?;
+    Ok(picked
+        .and_then(|p| p.into_path().ok())
+        .map(|p| b.register_picked(&p)))
+}
+
+#[tauri::command]
+async fn resolve_drop_image(b: B<'_>, paths: Vec<String>) -> Result<Option<PickedImage>, String> {
+    blocking(&b, move |b| Ok(b.resolve_drop_image(&paths))).await
 }
 
 #[tauri::command]
@@ -272,6 +300,8 @@ fn main() {
             set_window_theme,
             pick_folders,
             resolve_drop,
+            pick_image,
+            resolve_drop_image,
             start_scan,
             cancel_scan,
             get_results,

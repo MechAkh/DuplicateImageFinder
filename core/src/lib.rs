@@ -5,6 +5,7 @@
 //! - [`similarity`]: the pair test (DESIGN 4).
 //! - [`index`]: candidate search, brute force and MIH (DESIGN 5).
 //! - [`group`]: clique grouping (DESIGN 6).
+//! - [`query`]: find by image, one search image vs the folders (DESIGN 13).
 //! - [`select`]: auto-select and the present view (DESIGN 7).
 //! - [`cache`]: the SQLite fingerprint cache (DESIGN 9).
 //! - [`settings`]: settings load/save (DESIGN 12).
@@ -17,6 +18,7 @@ pub mod discover;
 pub mod group;
 pub mod index;
 pub mod model;
+pub mod query;
 pub mod scan;
 pub mod select;
 pub mod settings;

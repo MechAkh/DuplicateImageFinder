@@ -76,9 +76,9 @@ function trapTab(e) {
 }
 
 function pane(m, label) {
-  const ticked = cur.isTicked(m.id);
-  const tag = m.reference
-    ? h("span", { class: "badge best" }, "Best")
+  const ticked = !m.query && cur.isTicked(m.id);
+  const tag = m.query ? h("span", { class: "badge query" }, "Search image")
+    : m.reference ? h("span", { class: "badge best" }, "Best")
     : m.exact ? exactMark("badge exact") : h("span", { class: "badge similar" }, `Similar ${formatPercent(m.similarity)}`);
   const box = h("div", { class: "v-img" });
   if (m.decodable) {
@@ -101,7 +101,7 @@ function pane(m, label) {
     ["Size", `${formatSize(m.size)} (${formatCount(m.size)} bytes)`],
     ["Modified", formatDate(m.mtime)], ["Format", m.format],
   ];
-  if (m.transform && m.transform !== "none") rows.push(["Orientation", `${TRANSFORM_LABEL[m.transform]} compared with the best copy`]);
+  if (m.transform && m.transform !== "none") rows.push(["Orientation", `${TRANSFORM_LABEL[m.transform]} compared with ${m.refLabel || "the best copy"}`]);
   return h("section", { class: `v-pane${ticked ? " ticked" : ""}` },
     h("div", { class: "v-pane-label" }, h("span", null, ticked ? `${label}, ticked for the Recycle Bin` : label), tag),
     box,
@@ -113,18 +113,21 @@ function render() {
   const i = index();
   const m = ms[i];
   const best = ms[0];
-  const ticked = cur.isTicked(m.id);
+  // find by image: member 0 is the search image, not a "best copy"
+  const q = !!best.query;
+  const refName = q ? "Search image" : "Best copy";
+  const ticked = !m.query && cur.isTicked(m.id);
   const btn = (label, ic, run, cls = "btn quiet") => {
     const b = h("button", { class: cls, type: "button" }, ic ? icon(ic, 16) : null, label);
     b.addEventListener("click", run);
     return b;
   };
-  const cmp = btn(cur.compare ? "Single view" : "Compare with best", "compare", () => { cur.compare = !cur.compare; render(); });
+  const cmp = btn(cur.compare ? "Single view" : q ? "Compare with search image" : "Compare with best", "compare", () => { cur.compare = !cur.compare; render(); });
   cmp.disabled = i === 0;
   cmp.setAttribute("aria-pressed", String(cur.compare));
-  cmp.title = "Show the best copy beside this one (C)";
-  const tickBtn = btn(ticked ? "Untick" : "Tick", ticked ? "undo" : "check", () => cur.toggle(cur.id), ticked ? "btn" : "btn danger");
-  tickBtn.title = "Tick or untick for the Recycle Bin (Space)";
+  cmp.title = `Show ${q ? "the search image" : "the best copy"} beside this one (C)`;
+  const tickBtn = m.query ? null : btn(ticked ? "Untick" : "Tick", ticked ? "undo" : "check", () => cur.toggle(cur.id), ticked ? "btn" : "btn danger");
+  if (tickBtn) tickBtn.title = "Tick or untick for the Recycle Bin (Space)";
   const close = h("button", { class: "icon-btn", type: "button", "aria-label": "Close the viewer", title: "Close (Esc)" }, icon("x", 16));
   close.addEventListener("click", closeViewer);
 
@@ -135,8 +138,8 @@ function render() {
     btn("Show in Explorer", "folder", () => cur.reveal(m.id)),
     tickBtn, close);
 
-  const body = h("div", { class: "v-body" }, pane(m, i === 0 ? "Best copy" : "This copy"));
-  if (cur.compare && i > 0) body.append(pane(best, "Best copy"));
+  const body = h("div", { class: "v-body" }, pane(m, i === 0 ? refName : q ? "This match" : "This copy"));
+  if (cur.compare && i > 0) body.append(pane(best, refName));
   const prev = h("button", { class: "v-nav prev", type: "button", "aria-label": "Previous image", disabled: i === 0 || null }, icon("left", 20));
   prev.addEventListener("click", () => step(-1));
   const next = h("button", { class: "v-nav next", type: "button", "aria-label": "Next image", disabled: i === ms.length - 1 || null }, icon("right", 20));
@@ -146,7 +149,7 @@ function render() {
   const hint = h("p", { class: "v-hint" },
     h("span", null, h("kbd", null, "←"), h("kbd", null, "→"), " move through the group"),
     h("span", null, h("kbd", null, "Space"), " ticks"),
-    h("span", null, h("kbd", null, "C"), " compares with the best copy"),
+    h("span", null, h("kbd", null, "C"), q ? " compares with the search image" : " compares with the best copy"),
     h("span", null, h("kbd", null, "Esc"), " closes"));
   const hadFocus = root.contains(document.activeElement) && document.activeElement !== root;
   root.replaceChildren(top, body, hint);

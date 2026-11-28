@@ -360,3 +360,36 @@ field keeps its default; the rest of the file is still used. Written as
 are in IPC.md (`Settings`). The folder list is deliberately **not** saved
 (V1's choice, kept). Window size and position are saved by Tauri's
 window-state plugin.
+
+## 13. Find by image (`core::query`)
+
+A scan with `queryImage` set searches the chosen folders for copies of one
+image instead of duplicates among all files.
+
+- **What is compared.** The search image is fingerprinted first (same
+  fingerprinter, same cache). If it cannot be read, the scan fails with
+  "The search image could not be read: …". Every discovered file is then
+  compared with the search image only, never with the other files, using
+  the same test as a duplicate scan: the same content hash is an exact
+  match (100 %, no transform); otherwise both must be decodable and
+  `similarity::compare(query, file)` must pass at the chosen threshold,
+  colour gate and transform setting. The reported transform is the one
+  that maps the search image onto the file.
+- **Linear, no index.** One pass over the records, O(n). The MIH index and
+  the grouping of section 6 are not used: there is one fixed centre, so
+  complete linkage has nothing to decide.
+- **The result** is at most one group, id 1: the search image (file id 1,
+  the reference) followed by the matches (ids 2.., by match descending,
+  then path). A file with the same normalised path as the search image (it
+  lies inside a searched folder) is not listed twice. No match → no group.
+  `queryImage` and `queryFileId` are set in the result.
+- **The search image is never deleted.** Auto-select returns every present
+  match and never the search image, whatever the rule; `deleteFiles`
+  refuses its id ("the search image is kept") and never passes it to the
+  shell.
+- **An undecodable search image** (read, but no pixels) finds exact copies
+  only (same content hash), and the scan reports it as the first entry of
+  `errors`.
+- Picked or dropped search images get a token for a preview at
+  `http://thumb.localhost/picked/<token>?w=`, kept for the last 32 picks in
+  a 16 MB cache of their own.

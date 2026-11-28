@@ -18,6 +18,22 @@
     </div>
 
     <fieldset class="side-body" id="side-body">
+      <div class="sec mode-sec">
+        <div class="seg mode-seg" role="radiogroup" aria-label="What to find">
+          <label><input type="radio" name="mode" value="dup" id="mode-dup" checked><span>Find duplicates</span></label>
+          <label><input type="radio" name="mode" value="image" id="mode-image"><span>Find by image</span></label>
+        </div>
+      </div>
+
+      <section class="sec" id="query-sec" aria-labelledby="query-h" hidden>
+        <div class="sec-head"><h2 id="query-h">Image</h2></div>
+        <div class="qslot" id="query-slot" role="group" aria-live="polite"></div>
+        <div class="row">
+          <button class="btn" type="button" id="pick-image"><span class="btn-ico" data-icon="image"></span><span id="pick-image-label">Choose image</span></button>
+          <button class="btn quiet" type="button" id="clear-image" hidden>Remove</button>
+        </div>
+      </section>
+
       <section class="sec" aria-labelledby="folders-h">
         <div class="sec-head"><h2 id="folders-h">Folders</h2><span class="sec-count" id="folder-count"></span></div>
         <div class="folders" id="folder-list" role="listbox" tabindex="0" aria-labelledby="folders-h"></div>
@@ -99,6 +115,6 @@
   </main>
 </div>
 <div class="viewer" id="viewer" hidden tabindex="-1" role="dialog" aria-modal="true" aria-label="Image viewer"></div>
-<div class="drop-veil" id="drop-veil" hidden><div><span data-icon="drop" class="veil-ico"></span>Drop to add these folders</div></div>
+<div class="drop-veil" id="drop-veil" hidden><div><span data-icon="drop" class="veil-ico"></span><span id="drop-veil-text">Drop to add these folders</span></div></div>
 </body>
 </html>

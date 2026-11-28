@@ -1,7 +1,9 @@
 //! The `thumb` protocol's pure parts (IPC.md "Thumbnails"): the URL parser
 //! and the LIFO render pool.
 //!
-//! WebView2 serves the protocol as `http://thumb.localhost/<scanId>/<fileId>?w=<px>`.
+//! WebView2 serves the protocol as `http://thumb.localhost/<scanId>/<fileId>?w=<px>`,
+//! and the preview of a picked search image as
+//! `http://thumb.localhost/picked/<token>?w=<px>`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -35,15 +37,41 @@ pub fn parse(path: &str, query: Option<&str>) -> Option<ThumbRequest> {
     let (scan, file) = rest.split_once('/')?;
     let scan_id: u64 = digits(scan)?.parse().ok()?;
     let file_id: u32 = digits(file)?.parse().ok()?;
-    let w = digits(query?.strip_prefix("w=")?)?;
-    let w = match w.parse::<u64>() {
-        Ok(n) => n.clamp(1, MAX_W as u64) as u32,
-        Err(_) => MAX_W, // only digits, so it overflowed: very large
-    };
+    let w = parse_w(query)?;
     Some(ThumbRequest {
         scan_id,
         file_id,
         w,
+    })
+}
+
+/// The query `w=<digits>`, clamped to 1..=[`MAX_W`].
+fn parse_w(query: Option<&str>) -> Option<u32> {
+    let w = digits(query?.strip_prefix("w=")?)?;
+    Some(match w.parse::<u64>() {
+        Ok(n) => n.clamp(1, MAX_W as u64) as u32,
+        Err(_) => MAX_W, // only digits, so it overflowed: very large
+    })
+}
+
+/// A parsed preview request of a picked search image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickedRequest {
+    /// The token that `pick_image` or `resolve_drop_image` gave.
+    pub token: u64,
+    /// The box in device pixels, clamped to 1..=[`MAX_W`].
+    pub w: u32,
+}
+
+/// Parses `http://thumb.localhost/picked/<token>?w=<px>`: the path must be
+/// exactly `/picked/<u64>`, the query as for [`parse`]. Anything else gives
+/// `None`. The token only names a path the backend registered; no path
+/// text is ever taken from the URL.
+pub fn parse_picked(path: &str, query: Option<&str>) -> Option<PickedRequest> {
+    let token: u64 = digits(path.strip_prefix("/picked/")?)?.parse().ok()?;
+    Some(PickedRequest {
+        token,
+        w: parse_w(query)?,
     })
 }
 
@@ -222,6 +250,33 @@ mod tests {
         ] {
             assert_eq!(parse(p, q), None, "{p:?} {q:?}");
         }
+    }
+
+    #[test]
+    fn parses_picked_urls_and_rejects_the_rest() {
+        let ok = |token, w| Some(PickedRequest { token, w });
+        assert_eq!(parse_picked("/picked/17", Some("w=256")), ok(17, 256));
+        assert_eq!(parse_picked("/picked/17", Some("w=0")), ok(17, 1));
+        assert_eq!(parse_picked("/picked/17", Some("w=9999")), ok(17, MAX_W));
+        for (p, q) in [
+            ("/picked/17", None),
+            ("/picked/17", Some("w=x")),
+            ("/picked/", Some("w=12")),
+            ("/picked", Some("w=12")),
+            ("/picked/17/", Some("w=12")),
+            ("/picked/17/3", Some("w=12")),
+            ("/picked/-1", Some("w=12")),
+            ("/picked/18446744073709551616", Some("w=12")),
+            ("/picked/C:%5Cx.jpg", Some("w=12")),
+            ("/picked/..%2F1", Some("w=12")),
+            ("/PICKED/17", Some("w=12")),
+            ("picked/17", Some("w=12")),
+            ("/7/42", Some("w=12")),
+        ] {
+            assert_eq!(parse_picked(p, q), None, "{p:?} {q:?}");
+        }
+        // The scan form does not accept a picked URL either.
+        assert_eq!(parse("/picked/17", Some("w=12")), None);
     }
 
     #[test]
