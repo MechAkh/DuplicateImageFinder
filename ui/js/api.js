@@ -189,9 +189,24 @@ export function sortedResults(sort) { return raw ? buildView(raw, sort) : null; 
 
 export const autoSelect = (rule, folder) => call("auto_select", { rule, folder });
 
+/** Store the current Keep rule; the results under it (Best = the copy the rule keeps), or null. */
+export async function setKeepRule(rule, folder, sort) {
+  raw = await call("set_keep_rule", { rule, folder: folder ?? null });
+  return raw ? buildView(raw, sort || currentSort) : null;
+}
+
+/** The byte-identical redundant copies: one file of each identical set is kept. */
+export const selectExact = (rule, folder) => call("select_exact", { rule, folder: folder ?? null });
+
 /** DeleteReport plus the results after it. */
 export async function deleteFiles(ids) {
   const report = await call("delete_files", { fileIds: ids });
+  return { report, results: await getResults(currentSort) };
+}
+
+/** Permanent delete (no Recycle Bin, no undo): DeleteReport plus the results after it. */
+export async function deleteFilesPermanently(ids) {
+  const report = await call("delete_files_permanently", { fileIds: ids });
   return { report, results: await getResults(currentSort) };
 }
 
@@ -208,6 +223,15 @@ export function setSort(sort) { currentSort = sort; }
 export const openFile = (fileId) => call("open_file", { fileId });
 export const revealFile = (fileId) => call("reveal_file", { fileId });
 export const copyText = (text) => call("copy_text", { text });
+
+/** The files themselves on the Windows clipboard (Paste in Explorer): a ClipboardReport. */
+export const copyFiles = (ids, cut) => call("copy_files", { fileIds: ids, cut: !!cut });
+
+/** The ids that left the disk since the scan, plus the results after it (null when none left). */
+export async function syncMissing() {
+  const ids = await call("sync_missing");
+  return { ids, results: ids.length ? await getResults(currentSort) : null };
+}
 
 /** { errors (at most 2,000), errorCount } of the last result. */
 export function getErrors() {

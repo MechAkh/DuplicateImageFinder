@@ -1,7 +1,8 @@
 //! The pair test (DESIGN section 4): dual-hash gate plus colour gate, with
-//! optional dihedral transforms.
+//! optional dihedral transforms, then the detail check on the winning
+//! transform.
 
-use crate::model::{Fingerprint, Transform};
+use crate::model::{DETAIL_N, Detail, Fingerprint, Transform};
 
 /// Lowest accepted `min_match`.
 pub const MIN_MATCH_LOW: u32 = 70;
@@ -124,6 +125,139 @@ pub fn match_pct(dist: u32) -> f64 {
     (f64::from(64 - d) * 1000.0 / 64.0).round() / 10.0
 }
 
+/// Detail check: the noise floor T of the measure `m` (grey levels). A pair
+/// with `m <= T` reads 100 %.
+///
+/// Calibrated by the dupimg detail probe (`probe/img_probes`, `img_detail`,
+/// DESIGN section 11): on the 16x16 grid made from the production base
+/// ("16p"), with the quantile tone curve ("hist") and the largest 2x2 window
+/// mean, taken both ways ("win2_hist_16p_sym"), the 528 true-duplicate pairs
+/// (re-encodes, scales, +-3 % brightness, rotations) measured at most 2.57;
+/// the local edits (text, logos of 1-2 %) measured 1.81 to 30.34 at the
+/// class minimums. 164 detail pairs read 100 % on the hashes; 87 of them
+/// stay at 100 % with this floor.
+pub const DETAIL_FLOOR: f64 = 3.5;
+/// Detail check: the slope of the percent curve above the floor:
+/// `detail_pct(m) = 100 - DETAIL_SLOPE x ln(1 + (m - T) / DETAIL_SCALE)`.
+pub const DETAIL_SLOPE: f64 = 3.0;
+/// Detail check: the scale of `m - T` inside the logarithm (grey levels).
+pub const DETAIL_SCALE: f64 = 2.0;
+/// Detail check: the highest percent of a pair above the floor, so that a
+/// measurable local difference never reads 100 %.
+pub const DETAIL_CAP: f64 = 99.9;
+
+/// Cell source indices of the 16x16 detail grid for each transform.
+const DETAIL_MAPS: [[u8; DETAIL_N * DETAIL_N]; 8] = build_detail_maps();
+
+const fn build_detail_maps() -> [[u8; DETAIL_N * DETAIL_N]; 8] {
+    let mut maps = [[0u8; DETAIL_N * DETAIL_N]; 8];
+    let n = DETAIL_N;
+    let m = n - 1;
+    let mut k = 0;
+    while k < 8 {
+        let mut y = 0;
+        while y < n {
+            let mut x = 0;
+            while x < n {
+                // Same table as Transform::source, n = 16.
+                let (sx, sy) = match k {
+                    0 => (x, y),
+                    1 => (y, m - x),
+                    2 => (m - x, m - y),
+                    3 => (m - y, x),
+                    4 => (m - x, y),
+                    5 => (x, m - y),
+                    6 => (y, x),
+                    _ => (m - y, m - x),
+                };
+                maps[k][y * n + x] = (sy * n + sx) as u8;
+                x += 1;
+            }
+            y += 1;
+        }
+        k += 1;
+    }
+    maps
+}
+
+/// Applies T_k to a 16x16 detail grid.
+pub fn transform_detail(grid: &Detail, t: Transform) -> Detail {
+    let map = &DETAIL_MAPS[t.index()];
+    let mut out = [0u8; DETAIL_N * DETAIL_N];
+    for (cell, &src) in map.iter().enumerate() {
+        out[cell] = grid[usize::from(src)];
+    }
+    out
+}
+
+/// One direction of the detail measure, `win2(a -> b)`: grid `a` is mapped
+/// through the quantile tone curve H that matches its value distribution to
+/// b's (the sorted b values over the rank range of each tie group of a,
+/// averaged), and the result is the largest mean of `|b - H(a)|` over any
+/// 2x2 window. Ported from the probe's `measures()` (mode 2 "hist", the
+/// `window_max(r, n, 2)` column); computed in f64 with exact integer sums,
+/// and each window sums its four values in sorted order, so the result does
+/// not depend on the orientation of the grids.
+pub fn detail_win2(a: &Detail, b: &Detail) -> f64 {
+    let mut count_a = [0u32; 256];
+    let mut count_b = [0u32; 256];
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        count_a[usize::from(x)] += 1;
+        count_b[usize::from(y)] += 1;
+    }
+    // Prefix sums of the sorted b values: cum[i] = sum of the i smallest.
+    let len = a.len();
+    let mut cum = vec![0u32; len + 1];
+    let mut i = 0;
+    for (v, &c) in count_b.iter().enumerate() {
+        for _ in 0..c {
+            cum[i + 1] = cum[i] + v as u32;
+            i += 1;
+        }
+    }
+    let mut map = [0f64; 256];
+    let mut start = 0usize;
+    for (v, &c) in count_a.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
+        let end = start + c as usize;
+        map[v] = f64::from(cum[end] - cum[start]) / f64::from(c);
+        start = end;
+    }
+    let n = DETAIL_N;
+    let r: Vec<f64> = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (f64::from(y) - map[usize::from(x)]).abs())
+        .collect();
+    let mut best = 0f64;
+    for y in 0..n - 1 {
+        for x in 0..n - 1 {
+            let i = y * n + x;
+            let mut w = [r[i], r[i + 1], r[i + n], r[i + n + 1]];
+            w.sort_by(f64::total_cmp);
+            best = best.max((w[0] + w[1] + w[2] + w[3]) / 4.0);
+        }
+    }
+    best
+}
+
+/// The symmetric detail measure `m = max(win2(a -> b), win2(b -> a))`.
+pub fn detail_measure(a: &Detail, b: &Detail) -> f64 {
+    detail_win2(a, b).max(detail_win2(b, a))
+}
+
+/// The detail percent of a measure `m`, one decimal: 100 at or below
+/// [`DETAIL_FLOOR`], else `min(99.9, 100 - 3 ln(1 + (m - 3.5) / 2))`.
+pub fn detail_pct(m: f64) -> f64 {
+    if m <= DETAIL_FLOOR {
+        return 100.0;
+    }
+    let p = 100.0 - DETAIL_SLOPE * (1.0 + (m - DETAIL_FLOOR) / DETAIL_SCALE).ln();
+    (p.min(DETAIL_CAP) * 10.0).round() / 10.0
+}
+
 /// The thresholds of one comparison run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Params {
@@ -133,6 +267,9 @@ pub struct Params {
     pub colour_limit: u32,
     /// Also test the seven non-identity transforms, in both directions.
     pub transforms: bool,
+    /// The `min_match` (clamped to 70..100): the detail percent of a passing
+    /// pair must reach it.
+    pub min_match: u32,
 }
 
 impl Params {
@@ -142,6 +279,7 @@ impl Params {
             max_dist: max_dist(min_match),
             colour_limit: colour_limit(min_match),
             transforms,
+            min_match: min_match.clamp(MIN_MATCH_LOW, MIN_MATCH_HIGH),
         }
     }
 }
@@ -179,6 +317,8 @@ pub struct PairDist {
     pub colour: u16,
     /// The T with T(a) ~ b, where `a` is the first argument of [`compare`].
     pub transform: Transform,
+    /// The detail percent at the best transform, in tenths (1000 = 100.0 %).
+    pub detail: u16,
 }
 
 impl PairDist {
@@ -187,9 +327,9 @@ impl PairDist {
         u32::from(self.dh.max(self.ph))
     }
 
-    /// Ordering key: weaker hash, then both hashes, then colour. Smaller is
-    /// closer.
-    pub fn key(&self) -> (u32, u32, u32) {
+    /// The hash-only ordering key: weaker hash, then both hashes, then
+    /// colour. [`compare`] picks the best transform by it.
+    fn hash_key(&self) -> (u32, u32, u32) {
         (
             self.worst(),
             u32::from(self.dh) + u32::from(self.ph),
@@ -197,9 +337,40 @@ impl PairDist {
         )
     }
 
-    /// The user-facing match in percent.
-    pub fn match_pct(&self) -> f64 {
+    /// The match in tenths of a percent: the lower of the hash percent and
+    /// the detail percent.
+    fn match_tenths(&self) -> u32 {
+        let hash = (match_pct(self.worst()) * 10.0).round() as u32;
+        hash.min(u32::from(self.detail))
+    }
+
+    /// Ordering key: the match (higher first), then the hash key, then the
+    /// detail percent (higher first). Smaller is closer.
+    pub fn key(&self) -> (u32, u32, u32, u32, u32) {
+        let (w, s, c) = self.hash_key();
+        (
+            1000 - self.match_tenths(),
+            w,
+            s,
+            c,
+            1000 - u32::from(self.detail.min(1000)),
+        )
+    }
+
+    /// The hash percent alone (the weaker hash), before the detail check.
+    pub fn hash_pct(&self) -> f64 {
         match_pct(self.worst())
+    }
+
+    /// The detail percent.
+    pub fn detail_pct(&self) -> f64 {
+        f64::from(self.detail) / 10.0
+    }
+
+    /// The user-facing match in percent: the lower of the hash percent and
+    /// the detail percent.
+    pub fn match_pct(&self) -> f64 {
+        f64::from(self.match_tenths()) / 10.0
     }
 
     /// The same distance seen from b: T(b) ~ a with T the inverse.
@@ -237,22 +408,24 @@ fn test_one(
         ph: ph as u8,
         colour: c as u16,
         transform: t,
+        detail: 1000,
     };
     // Strictly better only: the first candidate in enumeration order wins ties.
-    if best.is_none_or(|b| cand.key() < b.key()) {
+    if best.is_none_or(|b| cand.hash_key() < b.hash_key()) {
         *best = Some(cand);
     }
 }
 
-/// The pair test `pass(a, b)`. Returns the best passing distance, with the
-/// transform T such that T(a) ~ b, or `None` when the pair fails.
+/// The hash and colour stage of the pair test: the best passing distance by
+/// the hash key, with the transform T such that T(a) ~ b, or `None` when the
+/// hashes or the colour fail. The detail field is left at 100 %.
 ///
 /// With transforms on, every k is tried in both directions: T_k(a) vs b
 /// (reports T_k) and T_k(b) vs a (reports T_k inverse). The best candidate
-/// is the smallest [`PairDist::key`]; ties go to the lower k, then to the
-/// first direction.
+/// has the smallest hash key (weaker hash, both hashes, colour); ties go to
+/// the lower k, then to the first direction.
 #[inline]
-pub fn compare(a: &Hashes, b: &Hashes, p: &Params) -> Option<PairDist> {
+pub fn compare_hashes(a: &Hashes, b: &Hashes, p: &Params) -> Option<PairDist> {
     let mut best = None;
     if !p.transforms {
         test_one(a, 0, b, p, Transform::None, &mut best);
@@ -266,9 +439,55 @@ pub fn compare(a: &Hashes, b: &Hashes, p: &Params) -> Option<PairDist> {
     best
 }
 
+/// The pair test `pass(a, b)`: [`compare_hashes`], then the detail check on
+/// the winning transform T only: `detail_pct(detail_measure(T(a), b))` must
+/// reach `min_match`. Returns the distance with the transform T such that
+/// T(a) ~ b, or `None` when the pair fails. The detail grids are separate
+/// arguments so that the search keeps them out of its hot loop.
+#[inline]
+pub fn compare(
+    a: &Hashes,
+    a_detail: &Detail,
+    b: &Hashes,
+    b_detail: &Detail,
+    p: &Params,
+) -> Option<PairDist> {
+    let d = compare_hashes(a, b, p)?;
+    detail_stage(d, a_detail, b_detail, p)
+}
+
+/// The detail stage of [`compare`], out of line so that the search's hot
+/// loop keeps only the hash and colour tests.
+#[inline(never)]
+fn detail_stage(
+    mut d: PairDist,
+    a_detail: &Detail,
+    b_detail: &Detail,
+    p: &Params,
+) -> Option<PairDist> {
+    let ta = transform_detail(a_detail, d.transform);
+    let pct = detail_pct(detail_measure(&ta, b_detail));
+    let tenths = (pct * 10.0).round() as u32;
+    if tenths < p.min_match * 10 {
+        return None;
+    }
+    d.detail = tenths as u16;
+    Some(d)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A flat detail grid: the detail measure of two flat grids is 0 under
+    /// any transform, so a pair of them reads 100 % on the detail check.
+    pub(crate) const FLAT: Detail = [128; DETAIL_N * DETAIL_N];
+
+    /// The pair test on units without detail (flat grids): the hash and
+    /// colour stage decides alone.
+    pub(crate) fn compare(a: &Hashes, b: &Hashes, p: &Params) -> Option<PairDist> {
+        super::compare(a, &FLAT, b, &FLAT, p)
+    }
 
     fn h(d: u64, p: u64) -> Hashes {
         Hashes {
@@ -368,8 +587,14 @@ pub(crate) mod tests {
             ph: 3,
             colour: 0,
             transform: Transform::None,
+            detail: 1000,
         };
         assert_eq!(d.match_pct(), 95.3);
+        // The detail percent caps the match.
+        let low = PairDist { detail: 921, ..d };
+        assert_eq!(low.match_pct(), 92.1);
+        assert_eq!(low.hash_pct(), 95.3);
+        assert!(d.key() < low.key());
     }
 
     #[test]
@@ -534,5 +759,171 @@ pub(crate) mod tests {
         fp.phash = 6;
         fp.variants[0] = (1, 2);
         assert_eq!(Hashes::of(&fp).variants[0], (5, 6));
+    }
+
+    /// A smooth, asymmetric detail grid with a little texture, values 40..170.
+    pub(crate) fn grid(seed: u64) -> Detail {
+        let mut r = crate::index::tests::Rng(seed);
+        let mut g = [0u8; DETAIL_N * DETAIL_N];
+        for (i, v) in g.iter_mut().enumerate() {
+            let (x, y) = ((i % DETAIL_N) as u64, (i / DETAIL_N) as u64);
+            *v = (40 + x * 5 + y * 2 + (x * y) % 7 + r.below(6)) as u8;
+        }
+        g
+    }
+
+    /// `g` with the 2x2 block at (x, y) raised by `delta`.
+    fn with_block(g: &Detail, x: usize, y: usize, delta: u8) -> Detail {
+        let mut out = *g;
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let i = (y + dy) * DETAIL_N + x + dx;
+            out[i] = out[i].saturating_add(delta);
+        }
+        out
+    }
+
+    #[test]
+    fn detail_pct_formula() {
+        assert_eq!(detail_pct(0.0), 100.0);
+        assert_eq!(detail_pct(2.57), 100.0, "the probe's duplicate maximum");
+        assert_eq!(detail_pct(DETAIL_FLOOR), 100.0);
+        assert_eq!(detail_pct(3.5001), 99.9, "capped below 100 above the floor");
+        // 100 - 3 ln(1 + 6.5 / 2) = 95.659...
+        assert_eq!(detail_pct(10.0), 95.7);
+        // 100 - 3 ln(1 + 26.5 / 2) = 92.028...
+        assert_eq!(detail_pct(30.0), 92.0);
+        let mut last = 100.0;
+        for i in 0..2550 {
+            let p = detail_pct(f64::from(i) / 10.0);
+            assert!(p <= last);
+            last = p;
+        }
+    }
+
+    #[test]
+    fn detail_identical_and_tone_shift_read_100() {
+        for seed in 0..20 {
+            let a = grid(seed);
+            assert_eq!(detail_measure(&a, &a), 0.0);
+            // Brighter and with more contrast: a monotone curve, absorbed.
+            let up = a.map(|v| (f64::from(v) * 1.1 + 7.0).round().min(255.0) as u8);
+            // Darker and flatter: merges neighbouring values.
+            let down = a.map(|v| (f64::from(v) * 0.9 + 3.0).round() as u8);
+            // A gamma curve.
+            let gamma = a.map(|v| (255.0 * (f64::from(v) / 255.0).powf(0.8)).round() as u8);
+            for (name, b) in [("up", up), ("down", down), ("gamma", gamma)] {
+                let m = detail_measure(&a, &b);
+                assert!(m <= DETAIL_FLOOR, "seed {seed} {name}: m = {m}");
+                assert_eq!(detail_pct(m), 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn detail_one_changed_block_is_below_100_and_monotonic() {
+        for seed in 0..10 {
+            let a = grid(seed);
+            let mut last_m = -1.0;
+            let mut last_pct = 100.0;
+            for delta in [10u8, 20, 40, 60, 80] {
+                let b = with_block(&a, 6, 9, delta);
+                let m = detail_measure(&a, &b);
+                let pct = detail_pct(m);
+                assert!(m > last_m, "seed {seed} delta {delta}: m {m} <= {last_m}");
+                assert!(pct <= last_pct);
+                assert!(pct < 100.0, "seed {seed} delta {delta}: m {m}");
+                last_m = m;
+                last_pct = pct;
+            }
+        }
+    }
+
+    #[test]
+    fn detail_measure_is_symmetric_and_transform_invariant() {
+        for seed in 0..20 {
+            let a = grid(seed);
+            let b = with_block(&a, (seed % 15) as usize, 3, 25 + seed as u8);
+            let m = detail_measure(&a, &b);
+            assert_eq!(m, detail_measure(&b, &a));
+            for t in Transform::ALL {
+                let (ta, tb) = (transform_detail(&a, t), transform_detail(&b, t));
+                assert_eq!(detail_measure(&ta, &tb), m, "seed {seed} {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn detail_transform_map_matches_brute_force() {
+        let a = grid(3);
+        for t in Transform::ALL {
+            let got = transform_detail(&a, t);
+            for y in 0..DETAIL_N {
+                for x in 0..DETAIL_N {
+                    let (sx, sy) = t.source(x, y, DETAIL_N);
+                    assert_eq!(got[y * DETAIL_N + x], a[sy * DETAIL_N + sx], "{t:?}");
+                }
+            }
+            // The inverse undoes it.
+            assert_eq!(transform_detail(&got, t.inverse()), a);
+        }
+    }
+
+    #[test]
+    fn detail_gate_at_100_95_and_90() {
+        let h = asymmetric(5);
+        let a = grid(8);
+        let mut seen = [false; 3];
+        for delta in [2u8, 6, 10, 20, 30, 45, 60, 90] {
+            let b = with_block(&a, 4, 4, delta);
+            let pct = detail_pct(detail_measure(&a, &b));
+            for (i, mm) in [100u32, 95, 90].into_iter().enumerate() {
+                let p = Params::new(mm, false);
+                let got = super::compare(&h, &a, &h, &b, &p);
+                assert_eq!(
+                    got.is_some(),
+                    pct >= f64::from(mm),
+                    "delta {delta} pct {pct} mm {mm}"
+                );
+                if let Some(d) = got {
+                    assert_eq!(d.detail_pct(), pct);
+                    assert_eq!(d.match_pct(), pct, "hashes equal: the detail decides");
+                    assert_eq!(d.hash_pct(), 100.0);
+                } else {
+                    seen[i] = true;
+                }
+            }
+        }
+        assert_eq!(seen, [true, true, true], "each gate rejects some case");
+        // A clean pair passes at 100.
+        assert!(super::compare(&h, &a, &h, &a, &Params::new(100, false)).is_some());
+    }
+
+    #[test]
+    fn detail_follows_the_winning_transform() {
+        let p = Params::new(90, true);
+        let ha = asymmetric(9);
+        let a = grid(4);
+        let edited = with_block(&a, 10, 2, 40);
+        let plain = super::compare(&ha, &a, &ha, &edited, &p).unwrap();
+        assert!(plain.detail < 1000);
+        for t in Transform::ALL {
+            let hb = apply(&ha, t);
+            // A clean transformed copy reads 100, the edited one as unrotated.
+            let clean = super::compare(&ha, &a, &hb, &transform_detail(&a, t), &p).unwrap();
+            assert_eq!(clean.transform, t);
+            assert_eq!(clean.detail, 1000, "{t:?}");
+            let b = transform_detail(&edited, t);
+            let d = super::compare(&ha, &a, &hb, &b, &p).unwrap();
+            assert_eq!(d.detail, plain.detail, "{t:?}");
+            let r = super::compare(&hb, &b, &ha, &a, &p).unwrap();
+            assert_eq!(r.transform, t.inverse());
+            assert_eq!(r.key(), d.key(), "{t:?}");
+        }
+        // Without transforms, the rotated copy fails on the hashes already.
+        let off = Params::new(90, false);
+        let hb = apply(&ha, Transform::Rot90);
+        assert!(
+            super::compare(&ha, &a, &hb, &transform_detail(&a, Transform::Rot90), &off).is_none()
+        );
     }
 }

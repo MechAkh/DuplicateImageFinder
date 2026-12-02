@@ -27,43 +27,63 @@ pub fn path_in_folder(path: &str, folder: &str) -> bool {
     p.len() > f.len() && p.starts_with(&f) && p[f.len()..].starts_with('\\')
 }
 
-/// Picks the keeper among `present` (in member order): the first one that
-/// is best by the rule, so ties go to the earlier member.
+/// Orders two entries by the keep rule: `Less` when `a` is the better one
+/// to keep. Ties inside the rule (and `preferFolder`, whose folder test is
+/// done by [`keeper`]) go to the grouping rank, never to the member order,
+/// so the choice does not depend on the previous reference.
+fn rule_cmp(a: &FileEntry, b: &FileEntry, rule: KeepRule) -> Ordering {
+    let px = |e: &FileEntry| u64::from(e.width) * u64::from(e.height);
+    let by_rule = match rule {
+        KeepRule::HighestResolution => px(b).cmp(&px(a)),
+        KeepRule::LowestResolution => px(a).cmp(&px(b)),
+        KeepRule::LargestFile => b.size.cmp(&a.size),
+        KeepRule::SmallestFile => a.size.cmp(&b.size),
+        KeepRule::Newest => b.modified.cmp(&a.modified),
+        KeepRule::Oldest => a.modified.cmp(&b.modified),
+        KeepRule::PreferFolder => Ordering::Equal,
+    };
+    by_rule.then_with(|| rank_cmp(a, b))
+}
+
+/// Picks the keeper among `files` by the rule; ties go to the grouping rank
+/// (resolution desc, size desc, path asc). `preferFolder` keeps the
+/// best-ranked file inside `folder`; with no file there (or no folder) the
+/// best-ranked file of all.
 fn keeper<'a>(
-    present: &[&'a FileEntry],
+    files: &[&'a FileEntry],
     rule: KeepRule,
     folder: Option<&str>,
 ) -> Option<&'a FileEntry> {
-    let px = |e: &FileEntry| u64::from(e.width) * u64::from(e.height);
-    let mut best: Option<&FileEntry> = None;
-    if rule == KeepRule::PreferFolder {
-        let inside =
-            folder.and_then(|f| present.iter().copied().find(|e| path_in_folder(&e.path, f)));
-        return inside.or_else(|| present.first().copied());
+    let best =
+        |pool: &mut dyn Iterator<Item = &'a FileEntry>| pool.min_by(|a, b| rule_cmp(a, b, rule));
+    if rule == KeepRule::PreferFolder
+        && let Some(f) = folder
+        && let Some(inside) =
+            best(&mut files.iter().copied().filter(|e| path_in_folder(&e.path, f)))
+    {
+        return Some(inside);
     }
-    for &e in present {
-        let better = match best {
-            None => true,
-            Some(b) => match rule {
-                KeepRule::HighestResolution => px(e) > px(b),
-                KeepRule::LowestResolution => px(e) < px(b),
-                KeepRule::LargestFile => e.size > b.size,
-                KeepRule::SmallestFile => e.size < b.size,
-                KeepRule::Newest => e.modified > b.modified,
-                KeepRule::Oldest => e.modified < b.modified,
-                KeepRule::PreferFolder => false,
-            },
-        };
-        if better {
-            best = Some(e);
-        }
-    }
-    best
+    best(&mut files.iter().copied())
+}
+
+/// The present (not deleted, known) entries of a group, in member order.
+fn present_entries<'a>(
+    g: &Group,
+    deleted: &HashSet<u32>,
+    by_id: &HashMap<u32, &'a FileEntry>,
+) -> Vec<&'a FileEntry> {
+    g.members
+        .iter()
+        .filter(|m| !deleted.contains(&m.file_id))
+        .filter_map(|m| by_id.get(&m.file_id).copied())
+        .collect()
 }
 
 /// The file ids to mark for deletion: per group, every present (not
 /// deleted) member except one keeper. Groups with fewer than two present
-/// members return nothing. `folder` is used by `preferFolder` only.
+/// members return nothing. `folder` is used by `preferFolder` only. The
+/// keeper is the reference (member 0) of [`present_view`] under the same
+/// rule.
 ///
 /// For a find-by-image result (`query_image` set) it returns every present
 /// match and never the search image, whatever the rule.
@@ -90,17 +110,71 @@ pub fn auto_select(
         return out;
     }
     for g in &result.groups {
-        let present: Vec<&FileEntry> = g
-            .members
-            .iter()
-            .filter(|m| !deleted.contains(&m.file_id))
-            .filter_map(|m| by_id.get(&m.file_id).copied())
-            .collect();
+        let present = present_entries(g, deleted, &by_id);
         if present.len() < 2 {
             continue;
         }
         if let Some(keep) = keeper(&present, rule, folder) {
             out.extend(present.iter().filter(|e| e.id != keep.id).map(|e| e.id));
+        }
+    }
+    out
+}
+
+/// The file ids to mark so that only byte-identical redundant copies go:
+/// per group, the present members are split by content hash, and of each
+/// set of two or more files one is kept and the rest are returned. The
+/// kept file is the group's reference (the keeper by the rule, as in
+/// [`present_view`]) when it is in the set, otherwise the keeper of that
+/// set by the rule (ties to the grouping rank). A file with no
+/// byte-identical partner in its group is never returned.
+///
+/// Find by image: the set that holds the search image keeps it; the search
+/// image is never returned.
+pub fn select_exact(
+    result: &ScanResult,
+    deleted: &HashSet<u32>,
+    rule: KeepRule,
+    folder: Option<&str>,
+) -> Vec<u32> {
+    let by_id: HashMap<u32, &FileEntry> = result.files.iter().map(|f| (f.id, f)).collect();
+    let query = result.query_image.is_some();
+    let mut out = Vec::new();
+    for g in &result.groups {
+        let present = present_entries(g, deleted, &by_id);
+        if present.len() < 2 {
+            continue;
+        }
+        let reference = if query {
+            result.query_file_id
+        } else {
+            keeper(&present, rule, folder).map(|e| e.id)
+        };
+        // Exact sets in the order of their first member.
+        let mut sets: Vec<Vec<&FileEntry>> = Vec::new();
+        let mut set_of: HashMap<[u8; 32], usize> = HashMap::new();
+        for &e in &present {
+            // A file without search data cannot be proven identical.
+            let Some(s) = e.search.as_ref() else { continue };
+            let i = *set_of.entry(s.content_hash).or_insert_with(|| {
+                sets.push(Vec::new());
+                sets.len() - 1
+            });
+            sets[i].push(e);
+        }
+        for set in sets.iter().filter(|s| s.len() >= 2) {
+            let keep = match reference.filter(|r| set.iter().any(|e| e.id == *r)) {
+                Some(r) => r,
+                None => match keeper(set, rule, folder) {
+                    Some(k) => k.id,
+                    None => continue,
+                },
+            };
+            out.extend(
+                set.iter()
+                    .map(|e| e.id)
+                    .filter(|&id| id != keep && Some(id) != result.query_file_id),
+            );
         }
     }
     out
@@ -123,21 +197,31 @@ fn rematch(r: &FileEntry, m: &FileEntry, params: &Params) -> Option<(f64, bool, 
     if rs.content_hash == ms.content_hash {
         return Some((100.0, true, Transform::None));
     }
-    let d = compare(rs.hashes.as_ref()?, ms.hashes.as_ref()?, params)?;
+    let d = compare(
+        rs.hashes.as_ref()?,
+        &rs.detail,
+        ms.hashes.as_ref()?,
+        &ms.detail,
+        params,
+    )?;
     Some((d.match_pct(), false, d.transform))
 }
 
-/// Makes the best present member (by grouping rank) the reference and
-/// recomputes every other member against it. Returns the number of members
-/// that could not be compared (they keep their old values).
-fn rebase(group: &mut Group, by_id: &HashMap<u32, &FileEntry>, params: &Params) -> Result<u32, ()> {
+/// Makes the member `keep` the reference and recomputes every other member
+/// against it. Returns the number of members that could not be compared
+/// (they keep their old values).
+fn rebase(
+    group: &mut Group,
+    by_id: &HashMap<u32, &FileEntry>,
+    params: &Params,
+    keep: u32,
+) -> Result<u32, ()> {
     let entry = |id: u32| by_id.get(&id).copied().ok_or(());
-    let mut best = 0;
-    for (i, m) in group.members.iter().enumerate().skip(1) {
-        if rank_cmp(entry(m.file_id)?, entry(group.members[best].file_id)?) == Ordering::Less {
-            best = i;
-        }
-    }
+    let best = group
+        .members
+        .iter()
+        .position(|m| m.file_id == keep)
+        .ok_or(())?;
     group.members.swap(0, best);
     let r = entry(group.members[0].file_id)?;
     let mut stale = 0;
@@ -176,14 +260,25 @@ fn rebase(group: &mut Group, by_id: &HashMap<u32, &FileEntry>, params: &Params) 
 /// reclaimable counts are recomputed; `files` keeps only files still in a
 /// group.
 ///
-/// When a group's reference was deleted, the best present member by the
-/// grouping rank (resolution desc, size desc, path asc) becomes the
-/// reference, and every other member's match, exactness and transform are
-/// recomputed against it from the search data kept in [`FileEntry::search`].
-/// A group is a clique, so every pair passes; a member that still cannot
-/// be compared keeps its old values and is counted in
-/// [`ScanResult::stale_matches`].
-pub fn present_view(result: &ScanResult, deleted: &HashSet<u32>) -> ScanResult {
+/// The reference (member 0) of each group of a duplicate scan is the file
+/// that the keep rule `rule` (with `folder` for `preferFolder`) keeps among
+/// the present members, ties to the grouping rank (resolution desc, size
+/// desc, path asc); the view is a function of the stored result and the
+/// rule only, never of an earlier view. When that file is not the stored
+/// reference, every other member's match, exactness and transform are
+/// recomputed against it from the search data kept in
+/// [`FileEntry::search`]. A group is a clique, so every pair passes; a
+/// member that still cannot be compared keeps its old values and is
+/// counted in [`ScanResult::stale_matches`].
+///
+/// Find by image: the reference stays the search image, whatever the rule
+/// (the best-ranked present member if the search image left the disk).
+pub fn present_view(
+    result: &ScanResult,
+    deleted: &HashSet<u32>,
+    rule: KeepRule,
+    folder: Option<&str>,
+) -> ScanResult {
     let by_id: HashMap<u32, &FileEntry> = result.files.iter().map(|f| (f.id, f)).collect();
     let size_of = |id: u32| by_id.get(&id).map_or(0, |f| f.size);
     let params = Params::new(result.min_match, result.match_transforms);
@@ -196,9 +291,20 @@ pub fn present_view(result: &ScanResult, deleted: &HashSet<u32>) -> ScanResult {
         if g2.members.len() < 2 {
             continue;
         }
-        if !g2.members[0].reference {
-            // Every member id is in `by_id` (retained above).
-            stale += rebase(&mut g2, &by_id, &params).unwrap_or(0);
+        // Every member id is in `by_id` (retained above).
+        let present: Vec<&FileEntry> = g2.members.iter().map(|m| by_id[&m.file_id]).collect();
+        let keep = if result.query_image.is_some() {
+            result
+                .query_file_id
+                .filter(|q| present.iter().any(|e| e.id == *q))
+                .or_else(|| keeper(&present, KeepRule::HighestResolution, None).map(|e| e.id))
+        } else {
+            keeper(&present, rule, folder).map(|e| e.id)
+        };
+        if let Some(k) = keep
+            && (g2.members[0].file_id != k || !g2.members[0].reference)
+        {
+            stale += rebase(&mut g2, &by_id, &params, k).unwrap_or(0);
         }
         refresh_group(&mut g2, size_of);
         groups.push(g2);
@@ -323,21 +429,53 @@ mod tests {
         auto_select(&result(), &d, rule, folder)
     }
 
+    const HR: KeepRule = KeepRule::HighestResolution;
+    const RULES: [KeepRule; 7] = [
+        KeepRule::HighestResolution,
+        KeepRule::LowestResolution,
+        KeepRule::LargestFile,
+        KeepRule::SmallestFile,
+        KeepRule::Newest,
+        KeepRule::Oldest,
+        KeepRule::PreferFolder,
+    ];
+
     #[test]
     fn every_rule() {
-        // Group 2 (sizes, resolution and dates all tie) always keeps 5.
+        // Ties go to the grouping rank (resolution desc, size desc, path
+        // asc), not to the member order. Group 2 (sizes, resolution and
+        // dates all tie) keeps 5 by path.
         assert_eq!(
             keep(KeepRule::HighestResolution, &[], None),
             vec![2, 3, 4, 6]
         );
         assert_eq!(
             keep(KeepRule::LowestResolution, &[], None),
-            vec![1, 2, 4, 6]
-        ); // 3 first of 3/4 tie
-        assert_eq!(keep(KeepRule::LargestFile, &[], None), vec![1, 3, 4, 6]); // 2 before 4 (tie)
+            vec![1, 2, 3, 6]
+        ); // 3/4 tie: 4 is the larger file
+        assert_eq!(keep(KeepRule::LargestFile, &[], None), vec![1, 3, 4, 6]); // 2/4 tie: 2 has more pixels
         assert_eq!(keep(KeepRule::SmallestFile, &[], None), vec![1, 2, 4, 6]);
-        assert_eq!(keep(KeepRule::Newest, &[], None), vec![1, 3, 4, 6]); // 2 before 4 (tie)
+        assert_eq!(keep(KeepRule::Newest, &[], None), vec![1, 3, 4, 6]); // 2/4 tie: 2 has more pixels
         assert_eq!(keep(KeepRule::Oldest, &[], None), vec![1, 2, 4, 6]);
+    }
+
+    #[test]
+    fn the_keeper_does_not_depend_on_the_member_order() {
+        let mut rev = result();
+        for g in &mut rev.groups {
+            g.members.reverse();
+        }
+        let sorted = |mut v: Vec<u32>| {
+            v.sort();
+            v
+        };
+        for rule in RULES {
+            for folder in [None, Some("C:\\a"), Some("C:\\ab"), Some("E:\\none")] {
+                let a = auto_select(&result(), &HashSet::new(), rule, folder);
+                let b = auto_select(&rev, &HashSet::new(), rule, folder);
+                assert_eq!(sorted(a), sorted(b), "{rule:?} {folder:?}");
+            }
+        }
     }
 
     #[test]
@@ -358,10 +496,14 @@ mod tests {
         assert!(!path_in_folder("C:\\a", "C:\\a"));
         assert!(path_in_folder("C:\\x.jpg", "C:\\"));
         assert!(!path_in_folder("C:\\x.jpg", ""));
-        // C:\ab holds file 2; C:\a holds 1 and 4 -> best by member order is 1.
+        // C:\ab holds file 2; C:\a holds 1 and 4 -> best by rank is 1.
         assert_eq!(
             keep(KeepRule::PreferFolder, &[], Some("C:\\ab")),
             vec![1, 3, 4, 6]
+        );
+        assert_eq!(
+            keep(KeepRule::PreferFolder, &[], Some("C:\\a")),
+            vec![2, 3, 4, 6]
         );
         assert_eq!(
             keep(KeepRule::PreferFolder, &[], Some("c:\\b")),
@@ -371,7 +513,7 @@ mod tests {
             keep(KeepRule::PreferFolder, &[1], Some("C:\\a")),
             vec![2, 3, 6]
         );
-        // Nothing in the folder, or no folder: member order.
+        // Nothing in the folder, or no folder: the grouping rank.
         assert_eq!(
             keep(KeepRule::PreferFolder, &[], Some("E:\\none")),
             vec![2, 3, 4, 6]
@@ -382,7 +524,7 @@ mod tests {
     #[test]
     fn present_view_drops_deleted_and_small_groups() {
         let d: HashSet<u32> = [3, 6].into_iter().collect();
-        let v = present_view(&result(), &d);
+        let v = present_view(&result(), &d, HR, None);
         assert_eq!(v.groups.len(), 1);
         let ids: Vec<u32> = v.groups[0].members.iter().map(|m| m.file_id).collect();
         assert_eq!(ids, vec![1, 2, 4]);
@@ -395,7 +537,7 @@ mod tests {
         assert_eq!(v.summary.reclaimable, 1800);
         // Reference deleted: the next member is promoted.
         let d: HashSet<u32> = [1].into_iter().collect();
-        let v = present_view(&result(), &d);
+        let v = present_view(&result(), &d, HR, None);
         let g = v.groups.iter().find(|g| g.id == 1).unwrap();
         assert_eq!(g.members[0].file_id, 2);
         assert!(g.members[0].reference && g.members[0].match_pct == 100.0);
@@ -404,7 +546,7 @@ mod tests {
         // These hand-built entries carry no search data: old values kept.
         assert_eq!(v.stale_matches, 2);
         // Nothing deleted: unchanged.
-        assert_eq!(present_view(&result(), &HashSet::new()), result());
+        assert_eq!(present_view(&result(), &HashSet::new(), HR, None), result());
     }
 
     use crate::group::{FileRecord, GroupProgress, finalize, group_files};
@@ -412,6 +554,7 @@ mod tests {
     use crate::index::tests::{Rng, near_copy, random_unit};
     use crate::model::Fingerprint;
     use crate::similarity::Hashes;
+    use crate::similarity::tests::{FLAT, compare};
     use std::sync::atomic::AtomicBool;
 
     fn record(path: &str, size: u64, h: &Hashes, content: u8, w: u32) -> FileRecord {
@@ -429,6 +572,7 @@ mod tests {
                 phash: h.variants[0].1,
                 colour: h.colour,
                 variants: h.variants,
+                detail: FLAT,
             },
         }
     }
@@ -491,7 +635,7 @@ mod tests {
             id_of(&r, "c\\rot.jpg"),
         );
         assert_eq!(r.groups[0].members[0].file_id, rf);
-        let v = present_view(&r, &[rf].into_iter().collect());
+        let v = present_view(&r, &[rf].into_iter().collect(), HR, None);
         assert_eq!(v.stale_matches, 0);
         let g = &v.groups[0];
         let ids: Vec<u32> = g.members.iter().map(|m| m.file_id).collect();
@@ -556,6 +700,47 @@ mod tests {
     }
 
     #[test]
+    fn rebase_keeps_the_detail_check() {
+        // The member differs from the reference only by a local edit in the
+        // detail grid: after the rebase on the exact copy it still reads the
+        // detail percent, not 100 %.
+        let mut rng = Rng(11);
+        let base = random_unit(&mut rng);
+        let grid = crate::similarity::tests::grid(2);
+        let mut edited = grid;
+        for i in [50usize, 51, 66, 67] {
+            edited[i] = edited[i].saturating_add(12);
+        }
+        let with_detail = |mut rec: FileRecord, d: &crate::model::Detail| {
+            rec.fp.detail = *d;
+            rec
+        };
+        let files = vec![
+            with_detail(record("a\\ref.jpg", 1000, &base, 1, 400), &grid),
+            with_detail(record("b\\copy.jpg", 1000, &base, 1, 400), &grid),
+            with_detail(record("c\\edit.jpg", 900, &base, 2, 400), &edited),
+        ];
+        let r = grouped(&files);
+        let (rf, ed) = (id_of(&r, "a\\ref.jpg"), id_of(&r, "c\\edit.jpg"));
+        let before = r.groups[0]
+            .members
+            .iter()
+            .find(|m| m.file_id == ed)
+            .unwrap()
+            .match_pct;
+        assert!((95.0..100.0).contains(&before), "setup: {before}");
+        let v = present_view(&r, &[rf].into_iter().collect(), HR, None);
+        let after = v.groups[0]
+            .members
+            .iter()
+            .find(|m| m.file_id == ed)
+            .unwrap()
+            .match_pct;
+        assert_eq!(after, before);
+        assert_eq!(v.stale_matches, 0);
+    }
+
+    #[test]
     fn deleted_reference_rebases_on_the_best_ranked_member() {
         let mut rng = Rng(7);
         let base = random_unit(&mut rng);
@@ -572,7 +757,7 @@ mod tests {
             id_of(&r, "small.jpg"),
             id_of(&r, "big_rot.jpg"),
         );
-        let v = present_view(&r, &[rf].into_iter().collect());
+        let v = present_view(&r, &[rf].into_iter().collect(), HR, None);
         let g = &v.groups[0];
         // big_rot outranks small (300 px vs 100 px), whatever the list order.
         assert_eq!(g.members[0].file_id, br);
@@ -681,10 +866,10 @@ mod tests {
         let r = query_result();
         let q = r.query_file_id.unwrap();
         // Nothing deleted: unchanged, query fields kept.
-        assert_eq!(present_view(&r, &HashSet::new()), r);
+        assert_eq!(present_view(&r, &HashSet::new(), HR, None), r);
         // A match deleted: the search image stays the reference.
         let big = id_of(&r, "a\\big.jpg");
-        let v = present_view(&r, &[big].into_iter().collect());
+        let v = present_view(&r, &[big].into_iter().collect(), HR, None);
         assert_eq!(v.query_file_id, Some(q));
         assert_eq!(v.query_image, r.query_image);
         let g = &v.groups[0];
@@ -697,7 +882,7 @@ mod tests {
         assert_eq!(v.stale_matches, 0);
         // Every match deleted: the group is left out, and the query id too.
         let d: HashSet<u32> = r.groups[0].members[1..].iter().map(|m| m.file_id).collect();
-        let v = present_view(&r, &d);
+        let v = present_view(&r, &d, HR, None);
         assert!(v.groups.is_empty() && v.files.is_empty());
         assert_eq!(v.query_file_id, None);
         assert_eq!(v.query_image, r.query_image);
@@ -707,5 +892,265 @@ mod tests {
         let json = serde_json::to_value(&v).unwrap();
         assert_eq!(json["queryFileId"], serde_json::Value::Null);
         assert_eq!(json["queryImage"], "Q\\search.jpg");
+    }
+
+    /// `record` with a modified time in seconds.
+    fn record_t(path: &str, size: u64, h: &Hashes, content: u8, w: u32, secs: i64) -> FileRecord {
+        FileRecord {
+            mtime_ns: secs * 1_000_000_000,
+            ..record(path, size, h, content, w)
+        }
+    }
+
+    /// One real group of four: big (400 px, 5000 B, 2 s), its exact copy
+    /// (same size and pixels, 9 s), small (100 px, 800 B, 5 s) and a
+    /// rotated copy (300 px, 9000 B, 1 s). Every rule keeps another file.
+    fn rule_group() -> ScanResult {
+        let mut rng = Rng(11);
+        let base = random_unit(&mut rng);
+        let small = near_copy(&mut rng, &base, 1, Transform::None);
+        let rot = near_copy(&mut rng, &base, 1, Transform::Rot90);
+        grouped(&[
+            record_t("a\\big.jpg", 5000, &base, 1, 400, 2),
+            record_t("b\\big_copy.jpg", 5000, &base, 1, 400, 9),
+            record_t("c\\small.jpg", 800, &small, 2, 100, 5),
+            record_t("d\\rot.jpg", 9000, &rot, 3, 300, 1),
+        ])
+    }
+
+    /// The expected keeper of [`rule_group`] for each rule.
+    fn rule_cases(r: &ScanResult) -> Vec<(KeepRule, Option<&'static str>, u32)> {
+        let (big, copy, small, rot) = (
+            id_of(r, "a\\big.jpg"),
+            id_of(r, "b\\big_copy.jpg"),
+            id_of(r, "c\\small.jpg"),
+            id_of(r, "d\\rot.jpg"),
+        );
+        vec![
+            // big and its copy tie on pixels and size: path decides.
+            (KeepRule::HighestResolution, None, big),
+            (KeepRule::LowestResolution, None, small),
+            (KeepRule::LargestFile, None, rot),
+            (KeepRule::SmallestFile, None, small),
+            (KeepRule::Newest, None, copy),
+            (KeepRule::Oldest, None, rot),
+            (KeepRule::PreferFolder, Some("b"), copy),
+            (KeepRule::PreferFolder, Some("d"), rot),
+            // Nothing in the folder, or no folder: the grouping rank.
+            (KeepRule::PreferFolder, Some("zz"), big),
+            (KeepRule::PreferFolder, None, big),
+        ]
+    }
+
+    #[test]
+    fn the_keeper_of_every_rule_becomes_the_reference() {
+        let r = rule_group();
+        let params = Params::new(95, true);
+        let size: HashMap<u32, u64> = r.files.iter().map(|f| (f.id, f.size)).collect();
+        let total: u64 = size.values().sum();
+        for (rule, folder, want) in rule_cases(&r) {
+            let v = present_view(&r, &HashSet::new(), rule, folder);
+            assert_eq!(v.stale_matches, 0, "{rule:?} {folder:?}");
+            let g = &v.groups[0];
+            assert_eq!(g.members.len(), 4);
+            assert_eq!(g.members[0].file_id, want, "{rule:?} {folder:?}");
+            let m0 = &g.members[0];
+            assert!(m0.reference && m0.exact && m0.match_pct == 100.0);
+            assert_eq!(m0.transform, Transform::None);
+            assert_eq!(g.members.iter().filter(|m| m.reference).count(), 1);
+            // Every other member is measured against the new reference.
+            let rf = r.files.iter().find(|f| f.id == want).unwrap();
+            for m in &g.members[1..] {
+                let e = r.files.iter().find(|f| f.id == m.file_id).unwrap();
+                let (pct, exact, t) = rematch(rf, e, &params).unwrap();
+                assert_eq!((m.match_pct, m.exact, m.transform), (pct, exact, t));
+                if exact {
+                    assert_eq!(pct, 100.0);
+                } else {
+                    let d =
+                        compare(&hashes_of(&r, want), &hashes_of(&r, m.file_id), &params).unwrap();
+                    assert_eq!((m.match_pct, m.transform), (d.match_pct(), d.transform));
+                }
+            }
+            // Reference first, then match desc.
+            for w in g.members[1..].windows(2) {
+                assert!(w[0].match_pct >= w[1].match_pct);
+            }
+            // Totals follow the new reference.
+            assert_eq!(g.reclaimable, total - size[&want], "{rule:?} {folder:?}");
+            assert_eq!(v.summary.reclaimable, g.reclaimable);
+            let low = g.members.iter().map(|m| m.match_pct).fold(100.0, f64::min);
+            assert_eq!(g.min_match, low);
+            assert!(!g.all_exact);
+        }
+        // The default rule keeps the stored grouping as it is.
+        assert_eq!(present_view(&r, &HashSet::new(), HR, None).groups, r.groups);
+    }
+
+    #[test]
+    fn switching_the_rule_back_gives_the_same_view() {
+        let r = rule_group();
+        let none = HashSet::new();
+        for (a, fa, _) in rule_cases(&r) {
+            let va = present_view(&r, &none, a, fa);
+            for (b, fb, _) in rule_cases(&r) {
+                let vb = present_view(&r, &none, b, fb);
+                // A -> B -> A, as the backend does it (from the stored result).
+                assert_eq!(present_view(&r, &none, a, fa), va, "{a:?} {b:?}");
+                // Even from B's view: the result does not depend on the
+                // previous reference.
+                let vba = present_view(&vb, &none, a, fa);
+                assert_eq!(vba.groups, va.groups, "{a:?} {fa:?} via {b:?} {fb:?}");
+                assert_eq!(vba.summary, va.summary);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_select_is_every_member_but_member_0_of_the_view() {
+        let r = rule_group();
+        let big = id_of(&r, "a\\big.jpg");
+        let rot = id_of(&r, "d\\rot.jpg");
+        for deleted in [vec![], vec![big], vec![rot], vec![big, rot]] {
+            let d: HashSet<u32> = deleted.iter().copied().collect();
+            for rule in RULES {
+                for folder in [None, Some("b"), Some("c"), Some("zz")] {
+                    let v = present_view(&r, &d, rule, folder);
+                    let mut want: Vec<u32> = v
+                        .groups
+                        .iter()
+                        .flat_map(|g| g.members[1..].iter().map(|m| m.file_id))
+                        .collect();
+                    want.sort();
+                    let mut got = auto_select(&r, &d, rule, folder);
+                    got.sort();
+                    assert_eq!(got, want, "{rule:?} {folder:?} {deleted:?}");
+                    // The same over the view itself (as the backend calls it).
+                    let mut got = auto_select(&v, &d, rule, folder);
+                    got.sort();
+                    assert_eq!(got, want, "view: {rule:?} {folder:?} {deleted:?}");
+                }
+            }
+        }
+        // The hand-built result too (no search data).
+        for rule in RULES {
+            for folder in [None, Some("C:\\a"), Some("C:\\ab"), Some("c:\\b")] {
+                let v = present_view(&result(), &HashSet::new(), rule, folder);
+                let mut want: Vec<u32> = v
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.members[1..].iter().map(|m| m.file_id))
+                    .collect();
+                want.sort();
+                let mut got = keep(rule, &[], folder);
+                got.sort();
+                assert_eq!(got, want, "{rule:?} {folder:?}");
+            }
+        }
+    }
+
+    /// Two exact sets in one group: big + big_copy (400 px, 5000 B) and
+    /// small + small_copy (100 px, 800 B), plus a rotated file with no
+    /// byte-identical partner.
+    fn exact_group() -> ScanResult {
+        let mut rng = Rng(23);
+        let base = random_unit(&mut rng);
+        let small = near_copy(&mut rng, &base, 1, Transform::None);
+        let rot = near_copy(&mut rng, &base, 1, Transform::Rot90);
+        grouped(&[
+            record("a\\big.jpg", 5000, &base, 1, 400),
+            record("b\\big_copy.jpg", 5000, &base, 1, 400),
+            record("c\\small.jpg", 800, &small, 2, 100),
+            record("d\\small_copy.jpg", 800, &small, 2, 100),
+            record("e\\rot.jpg", 9000, &rot, 3, 300),
+        ])
+    }
+
+    fn exact(r: &ScanResult, deleted: &[u32], rule: KeepRule, folder: Option<&str>) -> Vec<u32> {
+        let d: HashSet<u32> = deleted.iter().copied().collect();
+        let mut v = select_exact(r, &d, rule, folder);
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn select_exact_keeps_one_file_of_each_identical_set() {
+        let r = exact_group();
+        let id = |p: &str| id_of(&r, p);
+        let (big, big_copy, small, small_copy, rot) = (
+            id("a\\big.jpg"),
+            id("b\\big_copy.jpg"),
+            id("c\\small.jpg"),
+            id("d\\small_copy.jpg"),
+            id("e\\rot.jpg"),
+        );
+        let sorted = |mut v: Vec<u32>| {
+            v.sort();
+            v
+        };
+        // Highest resolution: the reference (big) is in the first set and
+        // stays; the second set keeps its own keeper by the rule (a tie:
+        // path decides, small).
+        assert_eq!(exact(&r, &[], HR, None), sorted(vec![big_copy, small_copy]));
+        // Lowest resolution: the reference (small) is in the second set; the
+        // first set keeps big by the rank.
+        assert_eq!(
+            exact(&r, &[], KeepRule::LowestResolution, None),
+            sorted(vec![big_copy, small_copy])
+        );
+        // Prefer d: the reference is small_copy, so small goes.
+        assert_eq!(
+            exact(&r, &[], KeepRule::PreferFolder, Some("d")),
+            sorted(vec![big_copy, small])
+        );
+        // Prefer b: big_copy is the reference and stays.
+        assert_eq!(
+            exact(&r, &[], KeepRule::PreferFolder, Some("b")),
+            sorted(vec![big, small_copy])
+        );
+        // Largest file: the reference (rot) has no partner; each set keeps
+        // its own keeper.
+        assert_eq!(
+            exact(&r, &[], KeepRule::LargestFile, None),
+            sorted(vec![big_copy, small_copy])
+        );
+        for rule in RULES {
+            for folder in [None, Some("a"), Some("d"), Some("e")] {
+                let got = exact(&r, &[], rule, folder);
+                assert_eq!(got.len(), 2, "{rule:?} {folder:?}");
+                // Never a file with no byte-identical partner; one of each set stays.
+                assert!(!got.contains(&rot));
+                assert!(!(got.contains(&big) && got.contains(&big_copy)));
+                assert!(!(got.contains(&small) && got.contains(&small_copy)));
+                // The reference of the view under that rule is never returned.
+                let v = present_view(&r, &HashSet::new(), rule, folder);
+                assert!(!got.contains(&v.groups[0].members[0].file_id));
+            }
+        }
+        // Deleted members: a set of one returns nothing.
+        assert_eq!(exact(&r, &[big], HR, None), vec![small_copy]);
+        assert_eq!(exact(&r, &[big, small_copy], HR, None), Vec::<u32>::new());
+        assert_eq!(
+            exact(&r, &[rot, big_copy], KeepRule::SmallestFile, None),
+            vec![small_copy]
+        );
+    }
+
+    #[test]
+    fn select_exact_of_a_query_result_keeps_the_search_image() {
+        let r = query_result();
+        let q = r.query_file_id.unwrap();
+        let copy = id_of(&r, "b\\copy.jpg");
+        for rule in RULES {
+            for folder in [None, Some("Q"), Some("b"), Some("a")] {
+                assert_eq!(
+                    exact(&r, &[], rule, folder),
+                    vec![copy],
+                    "{rule:?} {folder:?}"
+                );
+            }
+        }
+        assert!(exact(&r, &[copy], HR, None).is_empty());
+        assert!(!exact(&r, &[], KeepRule::SmallestFile, None).contains(&q));
     }
 }

@@ -38,6 +38,30 @@ pub(crate) fn resize_u8(
     Some(dst.into_vec())
 }
 
+/// Side of the square detail grid.
+pub const DETAIL_N: usize = 16;
+
+/// The 16×16 grey detail grid, row-major, oriented like the base.
+pub type Detail = [u8; DETAIL_N * DETAIL_N];
+
+/// The detail grid of a base (DESIGN 3 step 9): the 32×32 base resized to
+/// 16×16 with the one resampler (Lanczos3), as the detail probe measured it
+/// ("16p").
+pub fn detail_grid(base: &Base) -> Detail {
+    let small = resize_u8(
+        base,
+        BASE_N as u32,
+        BASE_N as u32,
+        DETAIL_N as u32,
+        DETAIL_N as u32,
+        fir::PixelType::U8,
+    )
+    .unwrap_or_else(|| vec![0; DETAIL_N * DETAIL_N]);
+    let mut out = [0u8; DETAIL_N * DETAIL_N];
+    out.copy_from_slice(&small);
+    out
+}
+
 /// Luma plane (alpha over mid grey) and 4×4 colour grid of an oriented image.
 pub(crate) fn features(px: &Pixels) -> Option<(Base, [u8; 48])> {
     let luma = luma_plane(px)?;

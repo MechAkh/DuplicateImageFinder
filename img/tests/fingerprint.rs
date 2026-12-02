@@ -40,7 +40,10 @@ fn fields_are_consistent() {
     assert_eq!((fp.dhash, fp.phash), fp.variants[0]);
     let bytes = std::fs::read(&p).unwrap();
     assert_eq!(fp.content_hash, *blake3::hash(&bytes).as_bytes());
-    assert_eq!(dupimg::ALGO_VERSION, 2);
+    assert_eq!(dupimg::ALGO_VERSION, 3);
+    // The detail grid is the Lanczos3 16x16 of the base.
+    let base = grey_base_of_file(&p).unwrap();
+    assert_eq!(fp.detail, dupimg::detail_grid(&base));
 }
 
 #[test]

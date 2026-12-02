@@ -104,7 +104,7 @@ type FileEntry = {
 
 type Member = {
   fileId: number;
-  reference: boolean;        // true for exactly one member: the best copy, listed first
+  reference: boolean;        // true for exactly one member, listed first: the copy the current Keep rule keeps ("Best"; see set_keep_rule)
   match: number;             // 0..100, one decimal, vs the reference (reference: 100)
   exact: boolean;            // byte-identical to the reference (reference: true)
   transform: Transform;      // how this copy is rotated/mirrored vs the reference
@@ -112,7 +112,7 @@ type Member = {
 
 type Group = {
   id: number;
-  members: Member[];         // reference first, then match desc
+  members: Member[];         // reference first, then match desc, then rank (resolution desc, size desc, path asc)
   minMatch: number;          // lowest member match
   allExact: boolean;         // every member is byte-identical to the reference
   reclaimable: number;       // bytes: Σ sizes − reference size
@@ -136,7 +136,7 @@ type ScanResult = {
 };
 
 type DeleteReport = {
-  deleted: number[];                                // file ids now in the Recycle Bin
+  deleted: number[];                                // file ids now in the Recycle Bin (delete_files_permanently: removed from the disk)
   refused: { fileId: number; reason: string }[];    // not touched: would have been permanent
   failed: { fileId: number; message: string }[];    // not touched: an error
   undoDepth: number;                                // batches that Undo can restore
@@ -146,6 +146,12 @@ type RestoreReport = {
   restored: number[];                               // file ids back at their original path
   failed: { fileId: number; path: string; reason: string }[];
   undoDepth: number;
+};
+
+type ClipboardReport = {
+  copied: number[];                                 // file ids now on the clipboard
+  skipped: { fileId: number; reason: string }[];    // left out: "not found", "the search image is kept" (cut only)
+  cut: boolean;                                     // as asked
 };
 
 type CacheInfo = { entries: number; bytes: number; path: string };
@@ -167,16 +173,39 @@ Argument objects use the camelCase key names shown.
 | `resolve_drop_image` | `{ paths: string[] }` | `PickedImage \| null` | The first dropped path that is an existing file with one of the scan's image extensions; `null` when there is none. |
 | `start_scan` | `{ request: ScanRequest }` | `{ scanId: number }` | Rejects if a scan is running or `folders` is empty. With `queryImage`: rejects when that path is not an existing file. Progress events may arrive before this resolves. |
 | `cancel_scan` | – | `null` | No-op when idle. A `scan-finished` with `cancelled` follows. |
-| `get_results` | – | `ScanResult \| null` | The last **completed** scan; deleted files are left out, and groups with < 2 present members are left out. A cancelled or failed scan changes nothing: the previous result, its deleted files and its undo history stay. A completed scan replaces the result and clears the deleted set and the undo history. `delete_files` and `undo_delete` reject while a scan runs. |
-| `auto_select` | `{ rule: KeepRule, folder: string \| null }` | `number[]` | File ids to mark for deletion: all present members except one keeper per group. `folder` is used by `preferFolder` only. |
-| `delete_files` | `{ fileIds: number[] }` | `DeleteReport` | Recycle Bin only; never a permanent delete. One undo batch. A file whose size or modified time changed since the scan is refused ("changed since the scan"). Can take seconds for thousands of files (about 8 ms per file): show a busy state. |
+| `get_results` | – | `ScanResult \| null` | The last **completed** scan; deleted files are left out, and groups with < 2 present members are left out. A cancelled or failed scan changes nothing: the previous result, its deleted files and its undo history stay. A completed scan replaces the result and clears the deleted set and the undo history. `delete_files`, `delete_files_permanently` and `undo_delete` reject while a scan runs. The reference of each group is chosen by the current Keep rule (see "Keep rule and Best"). |
+| `set_keep_rule` | `{ rule: KeepRule, folder: string \| null }` | `ScanResult \| null` | Stores the current Keep rule of the result and returns the view under it (same shape as `get_results`). `folder` is used by `preferFolder` only. Not saved in `Settings`. |
+| `auto_select` | `{ rule: KeepRule, folder: string \| null }` | `number[]` | File ids to mark for deletion: every present member except member 0 of each group of the view under that rule. Also stores the rule (as `set_keep_rule`), so the view and the ticks agree. `folder` is used by `preferFolder` only. |
+| `select_exact` | `{ rule: KeepRule, folder: string \| null }` | `number[]` | File ids of the byte-identical redundant copies only: in each group, every set of byte-identical present members keeps one file (the reference when it is in the set, else the keeper of the set by the rule) and the rest are returned. A file with no byte-identical partner in its group is never returned, and the search image never. Does not store the rule. |
+| `delete_files` | `{ fileIds: number[] }` | `DeleteReport` | Recycle Bin only; never a permanent delete by itself: a file that would not go to the Recycle Bin is refused. One undo batch. A file whose size or modified time changed since the scan is refused ("changed since the scan"). Can take seconds for thousands of files (about 8 ms per file): show a busy state. |
+| `delete_files_permanently` | `{ fileIds: number[] }` | `DeleteReport` | Removes the files from the disk, no Recycle Bin, **no undo**. The UI calls it only after its danger confirm dialog. Same checks as `delete_files`: unknown ids go to `failed`, the search image and a changed file are refused. A read-only or locked file goes to `failed` with the OS message; its attributes are not changed. No undo batch is made and the undo history is unchanged; the files are left out of `get_results` like deleted files. |
 | `undo_delete` | – | `RestoreReport` | Restores the last batch. Rejects when there is nothing to undo. |
 | `open_file` | `{ fileId: number }` | `null` | Default app. |
 | `reveal_file` | `{ fileId: number }` | `null` | Explorer with the file selected. |
 | `copy_text` | `{ text: string }` | `null` | Clipboard. |
+| `copy_files` | `{ fileIds: number[], cut: boolean }` | `ClipboardReport` | Puts the files themselves on the Windows clipboard, for **Paste** in Explorer (see "Copy and cut files"). Rejects when no file is left to put there; the clipboard is then unchanged. |
+| `sync_missing` | – | `number[]` | Checks every present file of the result on disk and returns the ids that are gone (moved away by a cut and paste, or removed outside the app). They are left out of `get_results` from now on, like deleted files, but they are not in the undo history. `[]` when there is no result. Rejects while a scan runs. |
 | `cache_info` | – | `CacheInfo` | |
 | `clear_cache` | – | `null` | Rejects while a scan runs. |
 | `app_info` | – | `AppInfo` | |
+
+## Keep rule and Best
+
+The backend holds a current Keep rule (`rule`, `folder`) for the result. It
+starts as `Settings.keepRule` with no folder, and `set_keep_rule` and
+`auto_select` change it. It stays across scans.
+
+- In every group of a duplicate scan, the reference ("Best", member 0) is
+  the present member that the rule keeps. Ties inside the rule go to the
+  rank (resolution desc, size desc, path asc), never to the member order.
+  `preferFolder` with no member in the folder, or with no folder, falls
+  back to the rank.
+- The other members are measured again against the reference (`match`,
+  `exact`, `transform`); `minMatch`, `allExact`, `reclaimable` of the group
+  and `summary.reclaimable` follow it.
+- The view is computed from the stored result each time, so switching the
+  rule A → B → A gives the same view as A.
+- Find by image: the reference is always the search image.
 
 ## Find by image
 
@@ -198,10 +227,31 @@ is compared with the search image only, not with the other files.
   match: `groups` and `files` are empty and `queryFileId` is null.
 - `summary.groups` is 0 or 1, `summary.duplicates` is the number of
   matches, and `reclaimable` is the total size of the matches.
-- The search image is never deleted: `delete_files` puts its id in
-  `refused` ("the search image is kept"), and `auto_select` returns every
-  present match and never the search image, whatever the rule.
+- The search image is never deleted: `delete_files` and
+  `delete_files_permanently` put its id in `refused` ("the search image is
+  kept"), and `auto_select` returns every present match and never the
+  search image, whatever the rule. `select_exact` keeps the search image
+  in its byte-identical set.
 - The mode and the search image are not stored in `Settings`.
+
+## Copy and cut files
+
+`copy_files` works for a duplicate result and for a find-by-image result.
+
+- The clipboard gets the file list in the shell's own formats (`CF_HDROP`
+  plus `Preferred DropEffect`: copy, or move when `cut`), so **Paste** in
+  Explorer, on the desktop or in a file dialog copies or moves the files.
+  The app itself moves and deletes nothing: a cut file stays where it is
+  until the user pastes it somewhere.
+- A file id that is unknown, deleted or no longer on disk is skipped
+  ("not found"). With `cut`, the search image of a find-by-image result is
+  skipped ("the search image is kept"); it can be copied.
+- After a cut, the UI calls `sync_missing` each time the window gets the
+  focus again, then `get_results`, so files that were pasted elsewhere
+  leave the list.
+- UI rule for the target set: a right click on a ticked tile acts on every
+  ticked file; a right click on a tile that is not ticked acts on that file
+  only.
 
 ## Events (`listen(name, e => e.payload)`)
 

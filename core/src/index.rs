@@ -1,11 +1,13 @@
 //! Candidate search (DESIGN section 5): every unit pair (a < b) that passes
 //! [`compare`], by brute force or by multi-index hashing. Both paths return
-//! exactly the same pair set.
+//! exactly the same pair set. The detail grids sit in a parallel array that
+//! only [`compare`] reads, after the hash and colour gates passed.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
+use crate::model::Detail;
 use crate::similarity::{Hashes, PairDist, Params, compare, ham};
 
 /// The search path that ran.
@@ -161,13 +163,19 @@ fn seg_key(h: u64, (shift, bits): (u32, u32)) -> u64 {
 }
 
 /// Finds every passing pair. `progress` counts processed units (0..n).
+///
+/// `details[i]` is the detail grid of `units[i]`. The grids stay in their
+/// own array: the buckets and the candidate loops scan only the hashes, and
+/// a grid is read only for a pair that passed the hash and colour gates.
 pub fn search(
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     tuning: &Tuning,
     cancel: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<SearchOutput, Cancelled> {
+    assert_eq!(units.len(), details.len(), "one detail grid per unit");
     let n = units.len();
     let segs = segments(params.max_dist);
     // Pigeonhole needs more segments than max_dist.
@@ -192,14 +200,16 @@ pub fn search(
     if choice == SearchPath::Mih
         && let Some(b) = &buckets
     {
-        return mih_with(units, params, &segs, b, cancel, progress).map(|pairs| SearchOutput {
-            pairs,
-            path: SearchPath::Mih,
-            estimate,
+        return mih_with(units, details, params, &segs, b, cancel, progress).map(|pairs| {
+            SearchOutput {
+                pairs,
+                path: SearchPath::Mih,
+                estimate,
+            }
         });
     }
     drop(buckets);
-    brute_force(units, params, cancel, progress).map(|pairs| SearchOutput {
+    brute_force(units, details, params, cancel, progress).map(|pairs| SearchOutput {
         pairs,
         path: SearchPath::BruteForce,
         estimate,
@@ -221,10 +231,12 @@ pub fn estimate(units: &[Hashes], params: &Params, tuning: &Tuning) -> Option<Co
 /// Brute force over all pairs, in parallel over the first index.
 pub fn brute_force(
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     cancel: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<Vec<Pair>, Cancelled> {
+    assert_eq!(units.len(), details.len(), "one detail grid per unit");
     let n = units.len();
     let md = params.max_dist;
     // Structure of arrays for the cheap dHash prefilter, so the inner loop
@@ -248,9 +260,9 @@ pub fn brute_force(
                 return out;
             }
             if fast {
-                brute_row_popcnt(&dh, units, params, md, i, &mut out);
+                brute_row_popcnt(&dh, units, details, params, md, i, &mut out);
             } else {
-                brute_row(&dh, units, params, md, i, &mut out);
+                brute_row(&dh, units, details, params, md, i, &mut out);
             }
             progress.fetch_add(1, Ordering::Relaxed);
             out
@@ -282,6 +294,7 @@ fn has_popcnt() -> bool {
 fn brute_row(
     dh: &[[u64; 8]],
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     md: u32,
     i: usize,
@@ -295,7 +308,7 @@ fn brute_row(
         } else {
             ham(di[0], dj[0]) <= md
         };
-        if near && let Some(d) = compare(&units[i], &units[j], params) {
+        if near && let Some(d) = compare(&units[i], &details[i], &units[j], &details[j], params) {
             out.push(Pair {
                 a: i as u32,
                 b: j as u32,
@@ -310,18 +323,20 @@ fn brute_row(
 fn brute_row_popcnt_impl(
     dh: &[[u64; 8]],
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     md: u32,
     i: usize,
     out: &mut Vec<Pair>,
 ) {
-    brute_row(dh, units, params, md, i, out);
+    brute_row(dh, units, details, params, md, i, out);
 }
 
 /// [`brute_row`] compiled with POPCNT. Call only when [`has_popcnt`].
 fn brute_row_popcnt(
     dh: &[[u64; 8]],
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     md: u32,
     i: usize,
@@ -331,16 +346,18 @@ fn brute_row_popcnt(
     // SAFETY: callers check `has_popcnt()` first, so the CPU supports the
     // feature the function was compiled for.
     unsafe {
-        brute_row_popcnt_impl(dh, units, params, md, i, out)
+        brute_row_popcnt_impl(dh, units, details, params, md, i, out)
     }
     #[cfg(not(target_arch = "x86_64"))]
-    brute_row(dh, units, params, md, i, out)
+    brute_row(dh, units, details, params, md, i, out)
 }
 
 /// One MIH row: look up every variant of i, test the candidates.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn mih_row(
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     segs: &[(u32, u32)],
     buckets: &[Bucket],
@@ -369,7 +386,13 @@ fn mih_row(
         } else {
             (j, i as u32)
         };
-        if let Some(d) = compare(&units[a as usize], &units[b as usize], params) {
+        if let Some(d) = compare(
+            &units[a as usize],
+            &details[a as usize],
+            &units[b as usize],
+            &details[b as usize],
+            params,
+        ) {
             out.push(Pair { a, b, dist: d });
         }
     }
@@ -377,8 +400,10 @@ fn mih_row(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
+#[allow(clippy::too_many_arguments)]
 fn mih_row_popcnt_impl(
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     segs: &[(u32, u32)],
     buckets: &[Bucket],
@@ -386,12 +411,14 @@ fn mih_row_popcnt_impl(
     i: usize,
     out: &mut Vec<Pair>,
 ) {
-    mih_row(units, params, segs, buckets, kmax, i, out);
+    mih_row(units, details, params, segs, buckets, kmax, i, out);
 }
 
 /// [`mih_row`] compiled with POPCNT. Call only when [`has_popcnt`].
+#[allow(clippy::too_many_arguments)]
 fn mih_row_popcnt(
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     segs: &[(u32, u32)],
     buckets: &[Bucket],
@@ -402,10 +429,10 @@ fn mih_row_popcnt(
     #[cfg(target_arch = "x86_64")]
     // SAFETY: callers check `has_popcnt()` first.
     unsafe {
-        mih_row_popcnt_impl(units, params, segs, buckets, kmax, i, out)
+        mih_row_popcnt_impl(units, details, params, segs, buckets, kmax, i, out)
     }
     #[cfg(not(target_arch = "x86_64"))]
-    mih_row(units, params, segs, buckets, kmax, i, out)
+    mih_row(units, details, params, segs, buckets, kmax, i, out)
 }
 
 /// One segment's bucket table: (segment key, unit index), sorted.
@@ -440,26 +467,29 @@ fn bucket_square_sum(b: &Bucket) -> f64 {
 /// Multi-index hashing search (exposed so tests can run it at any n).
 pub fn mih(
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     cancel: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<Vec<Pair>, Cancelled> {
     let segs = segments(params.max_dist);
     if segs.len() as u32 <= params.max_dist {
-        return brute_force(units, params, cancel, progress);
+        return brute_force(units, details, params, cancel, progress);
     }
     let buckets = build_buckets(units, &segs);
-    mih_with(units, params, &segs, &buckets, cancel, progress)
+    mih_with(units, details, params, &segs, &buckets, cancel, progress)
 }
 
 fn mih_with(
     units: &[Hashes],
+    details: &[Detail],
     params: &Params,
     segs: &[(u32, u32)],
     buckets: &[Bucket],
     cancel: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<Vec<Pair>, Cancelled> {
+    assert_eq!(units.len(), details.len(), "one detail grid per unit");
     let n = units.len();
     let kmax = if params.transforms { 8 } else { 1 };
     let fast = has_popcnt();
@@ -471,9 +501,9 @@ fn mih_with(
                 return out;
             }
             if fast {
-                mih_row_popcnt(units, params, segs, buckets, kmax, i, &mut out);
+                mih_row_popcnt(units, details, params, segs, buckets, kmax, i, &mut out);
             } else {
-                mih_row(units, params, segs, buckets, kmax, i, &mut out);
+                mih_row(units, details, params, segs, buckets, kmax, i, &mut out);
             }
             progress.fetch_add(1, Ordering::Relaxed);
             out
@@ -491,9 +521,15 @@ fn mih_with(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::Transform;
-    use crate::similarity::transform_colour;
+    use crate::model::{DETAIL_N, Transform};
+    use crate::similarity::tests::{FLAT, apply, grid};
+    use crate::similarity::{transform_colour, transform_detail};
     use std::collections::BTreeMap;
+
+    /// Flat detail grids for units whose test does not look at the detail.
+    pub(crate) fn flat(n: usize) -> Vec<Detail> {
+        vec![FLAT; n]
+    }
 
     /// splitmix64, so the tests need no RNG crate.
     pub(crate) struct Rng(pub u64);
@@ -572,6 +608,61 @@ pub(crate) mod tests {
         v
     }
 
+    /// Clusters with detail grids: each copy is a near copy of its base (a
+    /// transformed copy by the group law with transforms on), with the
+    /// base's grid transformed the same way plus noise of +-2, and about one
+    /// copy in three has one 2x2 block changed by 6..90, so the detail check
+    /// rejects or lowers some pairs that pass the hashes.
+    pub(crate) fn clustered_detail(
+        n: usize,
+        seed: u64,
+        transforms: bool,
+    ) -> (Vec<Hashes>, Vec<Detail>) {
+        let mut r = Rng(seed);
+        let mut units = Vec::with_capacity(n);
+        let mut details = Vec::with_capacity(n);
+        while units.len() < n {
+            let base = random_unit(&mut r);
+            let base_grid = grid(r.next());
+            let size = 1 + r.below(8) as usize;
+            units.push(base);
+            details.push(base_grid);
+            for _ in 1..size {
+                let t = if transforms && r.below(3) == 0 {
+                    Transform::from_index(r.below(8) as usize)
+                } else {
+                    Transform::None
+                };
+                let bits = r.below(10);
+                let mut u = apply(&base, t);
+                for v in u.variants.iter_mut() {
+                    v.0 = r.flip(v.0, bits);
+                    v.1 = r.flip(v.1, bits);
+                }
+                for c in u.colour.iter_mut() {
+                    *c = c.saturating_add(r.below(6) as u8);
+                }
+                let mut g = transform_detail(&base_grid, t);
+                for v in g.iter_mut() {
+                    *v = (i32::from(*v) + r.below(5) as i32 - 2).clamp(0, 255) as u8;
+                }
+                if r.below(3) == 0 {
+                    let delta = 6 + r.below(85) as u8;
+                    let (x, y) = (r.below(15) as usize, r.below(15) as usize);
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let i = (y + dy) * DETAIL_N + x + dx;
+                        g[i] = g[i].saturating_add(delta);
+                    }
+                }
+                units.push(u);
+                details.push(g);
+            }
+        }
+        units.truncate(n);
+        details.truncate(n);
+        (units, details)
+    }
+
     fn degenerate(n: usize, seed: u64) -> Vec<Hashes> {
         // Many flat images: dHash near zero, so a few buckets hold most units.
         let mut r = Rng(seed);
@@ -591,11 +682,11 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn naive(units: &[Hashes], p: &Params) -> BTreeMap<(u32, u32), PairDist> {
+    fn naive(units: &[Hashes], details: &[Detail], p: &Params) -> BTreeMap<(u32, u32), PairDist> {
         let mut m = BTreeMap::new();
         for i in 0..units.len() {
             for j in i + 1..units.len() {
-                if let Some(d) = compare(&units[i], &units[j], p) {
+                if let Some(d) = compare(&units[i], &details[i], &units[j], &details[j], p) {
                     m.insert((i as u32, j as u32), d);
                 }
             }
@@ -607,13 +698,14 @@ pub(crate) mod tests {
         pairs.iter().map(|p| ((p.a, p.b), p.dist)).collect()
     }
 
-    fn run(units: &[Hashes], p: &Params, force: SearchPath) -> SearchOutput {
+    fn run(units: &[Hashes], details: &[Detail], p: &Params, force: SearchPath) -> SearchOutput {
         let tuning = Tuning {
             force: Some(force),
             ..Tuning::default()
         };
         search(
             units,
+            details,
             p,
             &tuning,
             &AtomicBool::new(false),
@@ -642,22 +734,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn mih_equals_brute_force_on_all_data_shapes() {
         let n = 2_200;
         let mut r = Rng(99);
         let random: Vec<Hashes> = (0..n).map(|_| random_unit(&mut r)).collect();
-        let all: Vec<(&str, Vec<Hashes>)> = vec![
-            ("random", random),
-            ("clustered", clustered(n, 11, false)),
-            ("clustered-t", clustered(n, 12, true)),
-            ("degenerate", degenerate(n, 13)),
+        let all: Vec<(&str, (Vec<Hashes>, Vec<Detail>))> = vec![
+            ("random", (random, flat(n))),
+            ("clustered", (clustered(n, 11, false), flat(n))),
+            ("clustered-t", (clustered(n, 12, true), flat(n))),
+            ("clustered-d", clustered_detail(n, 14, false)),
+            ("clustered-dt", clustered_detail(n, 15, true)),
+            ("degenerate", (degenerate(n, 13), flat(n))),
         ];
-        for (name, units) in &all {
+        for (name, (units, details)) in &all {
             for &max_dist_mm in &[100u32, 95, 90, 85, 80] {
                 for &transforms in &[false, true] {
                     let p = Params::new(max_dist_mm, transforms);
-                    let b = run(units, &p, SearchPath::BruteForce);
-                    let m = run(units, &p, SearchPath::Mih);
+                    let b = run(units, details, &p, SearchPath::BruteForce);
+                    let m = run(units, details, &p, SearchPath::Mih);
                     assert_eq!(b.path, SearchPath::BruteForce);
                     assert_eq!(m.path, SearchPath::Mih);
                     assert_eq!(
@@ -674,20 +769,54 @@ pub(crate) mod tests {
                     if *name != "random" && max_dist_mm <= 90 {
                         assert!(!b.pairs.is_empty(), "{name}: the test needs real matches");
                     }
+                    if name.starts_with("clustered-d") && max_dist_mm <= 90 {
+                        assert!(
+                            b.pairs.iter().any(|p| p.dist.detail < 1000),
+                            "{name}: the test needs pairs that the detail check lowers"
+                        );
+                    }
                 }
             }
         }
     }
 
     #[test]
+    fn detail_check_rejects_pairs_that_pass_the_hashes() {
+        // Same hashes, flat vs real grids: the detail check only removes
+        // pairs, and at 100 % it removes some.
+        let (units, details) = clustered_detail(1_000, 16, true);
+        for &mm in &[100u32, 95, 90] {
+            let p = Params::new(mm, true);
+            let with = run(&units, &details, &p, SearchPath::BruteForce);
+            let without = run(&units, &flat(units.len()), &p, SearchPath::BruteForce);
+            let w = as_map(&with.pairs);
+            let wo = as_map(&without.pairs);
+            assert!(w.keys().all(|k| wo.contains_key(k)), "mm {mm}");
+            assert!(
+                w.values().all(|d| d.match_pct() >= f64::from(mm)),
+                "mm {mm}"
+            );
+            if mm == 100 {
+                assert!(w.len() < wo.len(), "the detail check must reject some");
+            }
+        }
+    }
+
+    #[test]
     fn brute_force_equals_naive_reference() {
-        let units = clustered(400, 5, true);
-        for &t in &[false, true] {
-            let p = Params::new(85, t);
-            let b = run(&units, &p, SearchPath::BruteForce);
-            assert_eq!(as_map(&b.pairs), naive(&units, &p));
-            let m = run(&units, &p, SearchPath::Mih);
-            assert_eq!(as_map(&m.pairs), naive(&units, &p));
+        for (units, details) in [
+            (clustered(400, 5, true), flat(400)),
+            clustered_detail(400, 5, true),
+        ] {
+            for &t in &[false, true] {
+                for &mm in &[100u32, 95, 85] {
+                    let p = Params::new(mm, t);
+                    let b = run(&units, &details, &p, SearchPath::BruteForce);
+                    assert_eq!(as_map(&b.pairs), naive(&units, &details, &p));
+                    let m = run(&units, &details, &p, SearchPath::Mih);
+                    assert_eq!(as_map(&m.pairs), naive(&units, &details, &p));
+                }
+            }
         }
     }
 
@@ -699,30 +828,36 @@ pub(crate) mod tests {
         let p90 = Params::new(90, false);
         let t = Tuning::default();
         assert_eq!(
-            search(&small, &p90, &t, &cancel, &prog).unwrap().path,
+            search(&small, &flat(100), &p90, &t, &cancel, &prog)
+                .unwrap()
+                .path,
             SearchPath::BruteForce
         );
         let big = clustered(2_500, 2, false);
         // 90 %: 9-10-bit segments; at this n the model prefers brute force.
-        let out = search(&big, &p90, &t, &cancel, &prog).unwrap();
+        let out = search(&big, &flat(2_500), &p90, &t, &cancel, &prog).unwrap();
         assert_eq!(out.path, SearchPath::BruteForce);
         let e = out.estimate.unwrap();
         assert!(e.mih > e.brute);
         // 95 %: 16-bit segments, small buckets -> MIH.
         let p95 = Params::new(95, false);
-        let out = search(&big, &p95, &t, &cancel, &prog).unwrap();
+        let out = search(&big, &flat(2_500), &p95, &t, &cancel, &prog).unwrap();
         assert_eq!(out.path, SearchPath::Mih);
         assert!(out.estimate.unwrap().mih < out.estimate.unwrap().brute);
         // 80 %: max_dist 13, 14 segments of 4-5 bits < 8 -> brute force.
         let p80 = Params::new(80, false);
         assert_eq!(
-            search(&big, &p80, &t, &cancel, &prog).unwrap().path,
+            search(&big, &flat(2_500), &p80, &t, &cancel, &prog)
+                .unwrap()
+                .path,
             SearchPath::BruteForce
         );
         // Degenerate buckets fall back to brute force, also at 95 %.
         let deg = degenerate(2_500, 3);
         assert_eq!(
-            search(&deg, &p95, &t, &cancel, &prog).unwrap().path,
+            search(&deg, &flat(2_500), &p95, &t, &cancel, &prog)
+                .unwrap()
+                .path,
             SearchPath::BruteForce
         );
         // Thresholds and constants are injectable.
@@ -732,7 +867,9 @@ pub(crate) mod tests {
             ..Tuning::default()
         };
         assert_eq!(
-            search(&small, &p90, &low, &cancel, &prog).unwrap().path,
+            search(&small, &flat(100), &p90, &low, &cancel, &prog)
+                .unwrap()
+                .path,
             SearchPath::Mih
         );
     }
@@ -743,8 +880,14 @@ pub(crate) mod tests {
         let p = Params::new(90, true);
         let cancel = AtomicBool::new(true);
         let prog = AtomicUsize::new(0);
-        assert_eq!(brute_force(&units, &p, &cancel, &prog), Err(Cancelled));
-        assert_eq!(mih(&units, &p, &cancel, &prog), Err(Cancelled));
+        assert_eq!(
+            brute_force(&units, &flat(3_000), &p, &cancel, &prog),
+            Err(Cancelled)
+        );
+        assert_eq!(
+            mih(&units, &flat(3_000), &p, &cancel, &prog),
+            Err(Cancelled)
+        );
     }
 
     #[test]
@@ -752,7 +895,7 @@ pub(crate) mod tests {
         let units = clustered(500, 6, false);
         let p = Params::new(90, false);
         let prog = AtomicUsize::new(0);
-        brute_force(&units, &p, &AtomicBool::new(false), &prog).unwrap();
+        brute_force(&units, &flat(500), &p, &AtomicBool::new(false), &prog).unwrap();
         assert_eq!(prog.load(Ordering::Relaxed), 500);
     }
 }

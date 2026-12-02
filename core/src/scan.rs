@@ -570,6 +570,7 @@ mod tests {
                         phash: p,
                         colour: [50; 48],
                         variants: [(d, p); 8],
+                        detail: [128; crate::model::DETAIL_N * crate::model::DETAIL_N],
                     })
                 }
             }

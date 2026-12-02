@@ -1,4 +1,5 @@
-//! dupshell: Windows shell integration. See docs/DESIGN.md section 8.
+//! dupshell: Windows shell integration. See docs/DESIGN.md sections 8 and
+//! 14 (files on the clipboard, [`clipboard`]).
 //!
 //! This crate does the only destructive work in the app, under one hard
 //! rule: a file is either moved to the Recycle Bin or left untouched, never
@@ -12,6 +13,7 @@
 
 #[cfg(windows)]
 mod binlimit;
+pub mod clipboard;
 mod command;
 #[cfg(windows)]
 mod fileop;
@@ -20,6 +22,8 @@ mod sta;
 #[cfg(windows)]
 mod win;
 
+#[cfg(windows)]
+pub use clipboard::{put_files, read_files};
 pub use command::reveal_command_line;
 #[cfg(windows)]
 pub use fileop::{recycle, recycle_bin_ids, restore};

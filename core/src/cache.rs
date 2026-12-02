@@ -11,7 +11,7 @@ use std::time::Duration;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params_from_iter};
 
 use crate::discover::now_secs;
-use crate::model::{CacheInfo, Fingerprint};
+use crate::model::{CacheInfo, DETAIL_N, Fingerprint};
 
 /// Rows unused for this long are pruned.
 pub const PRUNE_AGE_SECS: i64 = 180 * 24 * 3600;
@@ -36,7 +36,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS fingerprints (
     phash INTEGER NOT NULL,
     colour BLOB NOT NULL,
     variants BLOB NOT NULL,
-    used_at INTEGER NOT NULL
+    used_at INTEGER NOT NULL,
+    detail BLOB NOT NULL DEFAULT x''
 );
 CREATE INDEX IF NOT EXISTS fingerprints_used_at ON fingerprints(used_at);";
 
@@ -97,10 +98,28 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
     conn.execute_batch(SCHEMA)?;
+    add_detail_column(&conn)?;
     let _n: i64 = conn.query_row("SELECT count(*) FROM fingerprints LIMIT 1", [], |r| {
         r.get(0)
     })?;
     Ok(conn)
+}
+
+/// A database of ALGO_VERSION 2 has no detail column: add it, empty, so
+/// its rows read as misses (their detail blob is not 256 bytes, and their
+/// algo version differs anyway).
+fn add_detail_column(conn: &Connection) -> rusqlite::Result<()> {
+    let has: i64 = conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('fingerprints') WHERE name = 'detail'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has == 0 {
+        conn.execute_batch(
+            "ALTER TABLE fingerprints ADD COLUMN detail BLOB NOT NULL DEFAULT x'';",
+        )?;
+    }
+    Ok(())
 }
 
 fn open_or_recover(path: &Path) -> Option<Connection> {
@@ -131,9 +150,11 @@ fn row_to_fp(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Fingerprint>> {
     let phash: i64 = row.get(9)?;
     let colour: Vec<u8> = row.get(10)?;
     let variants: Vec<u8> = row.get(11)?;
-    let (Ok(content_hash), Ok(colour)) = (
+    let detail: Vec<u8> = row.get(13)?;
+    let (Ok(content_hash), Ok(colour), Ok(detail)) = (
         <[u8; 32]>::try_from(content.as_slice()),
         <[u8; 48]>::try_from(colour.as_slice()),
+        <[u8; DETAIL_N * DETAIL_N]>::try_from(detail.as_slice()),
     ) else {
         return Ok(None);
     };
@@ -161,6 +182,7 @@ fn row_to_fp(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Fingerprint>> {
         phash: phash as u64,
         colour,
         variants: v,
+        detail,
     }))
 }
 
@@ -183,8 +205,8 @@ fn write_rows(
     {
         let mut st = tx.prepare_cached(
             "INSERT OR REPLACE INTO fingerprints (key, size, mtime_ns, algo_version, width, height,
-             format, decodable, content_hash, dhash, phash, colour, variants, used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             format, decodable, content_hash, dhash, phash, colour, variants, used_at, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )?;
         for r in rows {
             st.execute(rusqlite::params![
@@ -202,6 +224,7 @@ fn write_rows(
                 r.fp.colour.as_slice(),
                 variants_blob(&r.fp),
                 now,
+                r.fp.detail.as_slice(),
             ])?;
         }
     }
@@ -255,7 +278,7 @@ impl Cache {
                 let marks = vec!["?"; chunk.len()].join(",");
                 let sql = format!(
                     "SELECT key, size, mtime_ns, width, height, format, decodable, content_hash,
-                     dhash, phash, colour, variants, algo_version FROM fingerprints WHERE key IN ({marks})"
+                     dhash, phash, colour, variants, algo_version, detail FROM fingerprints WHERE key IN ({marks})"
                 );
                 let mut st = conn.prepare(&sql)?;
                 let mut rows = st.query(params_from_iter(chunk.iter().map(|c| c.1.as_str())))?;
@@ -518,6 +541,7 @@ mod tests {
             phash: v[0].1,
             colour: [seed.wrapping_add(1); 48],
             variants: v,
+            detail: std::array::from_fn(|i| seed.wrapping_add(i as u8)),
         }
     }
 
@@ -711,5 +735,47 @@ mod tests {
         assert_eq!(look(&c, "C:\\a.jpg", 1, 1), None);
         c.exec("UPDATE fingerprints SET format = 5, decodable = 'x'");
         assert_eq!(look(&c, "C:\\a.jpg", 1, 1), None);
+        c.store(&[row("C:\\b.jpg", 1, 1, 2)]);
+        c.exec("UPDATE fingerprints SET detail = x'0102' WHERE key = 'c:\\b.jpg'");
+        assert_eq!(look(&c, "C:\\b.jpg", 1, 1), None, "short detail blob");
+    }
+
+    #[test]
+    fn version_2_database_gets_the_detail_column() {
+        // A database written before the detail grid (ALGO_VERSION 2) has no
+        // `detail` column: it is added, its rows miss, new rows round-trip.
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("fp.sqlite3");
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE fingerprints (
+                    key TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL, algo_version INTEGER NOT NULL,
+                    width INTEGER NOT NULL, height INTEGER NOT NULL,
+                    format TEXT NOT NULL, decodable INTEGER NOT NULL,
+                    content_hash BLOB NOT NULL, dhash INTEGER NOT NULL,
+                    phash INTEGER NOT NULL, colour BLOB NOT NULL,
+                    variants BLOB NOT NULL, used_at INTEGER NOT NULL);
+                 INSERT INTO fingerprints VALUES ('c:\\old.jpg', 1, 1, 3, 10, 10,
+                    'JPEG', 1, zeroblob(32), 0, 0, zeroblob(48), zeroblob(128), 0);",
+            )
+            .unwrap();
+        }
+        let c = Cache::open(&p, 3);
+        assert!(c.is_available());
+        assert_eq!(c.count(), 1);
+        assert_eq!(
+            look(&c, "C:\\old.jpg", 1, 1),
+            None,
+            "no detail grid: a miss"
+        );
+        c.store(&[row("C:\\new.jpg", 1, 1, 7)]);
+        assert_eq!(look(&c, "C:\\new.jpg", 1, 1), Some(fp(7)));
+        drop(c);
+        // Opening again does not add the column twice.
+        let c = Cache::open(&p, 3);
+        assert!(c.is_available());
+        assert_eq!(look(&c, "C:\\new.jpg", 1, 1), Some(fp(7)));
     }
 }

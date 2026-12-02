@@ -16,7 +16,10 @@ start_scan with queryImage = a1_original.jpg whose result is GROUP_A with
 the search image first, the UI showing that one group (no tick on the search
 image), a screenshot to probe\\out\\app_smoke_query.png (never copied to
 docs), and delete_files refusing the search image while a2_copy.jpg is
-recycled and restored by undo_delete. Then WM_CLOSE, a kill after 5 s, and the temp folder is deleted. When every
+recycled and restored by undo_delete. Then copy and cut: copy_files puts
+a2 + a3 on the clipboard (read back by a hidden PowerShell), a cut keeps the
+search image, a4_half.png is moved away by Python (a stand-in paste) and
+sync_missing drops it; the clipboard is cleared at the end. Then WM_CLOSE, a kill after 5 s, and the temp folder is deleted. When every
 step passed and the page text shows no path under the user's profile, the
 capture is copied to docs\\screenshot.png (the pictures live under
 C:\\Windows\\Temp for this, when that folder is writable).
@@ -46,7 +49,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "dist", "DuplicateImageFinderV2.exe")
 OUT = os.path.join(ROOT, "probe", "out")
 DOCS_SHOT = os.path.join(ROOT, "docs", "screenshot.png")
-VERSION = "2.2.0"
+VERSION = "2.4.0"
 PORT = 9341
 # The UI shows full folder paths and docs\screenshot.png is public, so the
 # pictures go under a temp base whose path holds no user name.
@@ -661,6 +664,82 @@ def by_image(cdp: Cdp, images: str, request: dict) -> None:
         "undo after by-image delete",
         os.path.exists(a2) and sha(a2) == before and not un["failed"] and not left,
         json.dumps(un) + f"; left in bin: {json.dumps(left)}",
+    )
+
+    try:
+        clipboard_steps(cdp, images, ids, qid)
+    finally:
+        clear_clipboard()
+
+
+def powershell(script: str) -> subprocess.CompletedProcess:
+    """A hidden Windows PowerShell (STA, for the clipboard), UTF-8 output."""
+    return subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Sta",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + script,
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=NO_WINDOW,
+    )
+
+
+def clipboard_files() -> list[str]:
+    r = powershell("Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }")
+    return [l.strip() for l in r.stdout.splitlines() if l.strip()]
+
+
+def clear_clipboard() -> None:
+    """No temp path stays on the user's clipboard."""
+    powershell("Set-Clipboard -Value ' '")
+
+
+def clipboard_steps(cdp: Cdp, images: str, ids: dict, qid) -> None:
+    """copy_files, a cut that keeps the search image, and sync_missing after
+    a stand-in paste (a move by Python). The by-image result is current and
+    every file is back on disk."""
+    a2_id, a3_id, a4_id = ids.get("a2_copy.jpg"), ids.get("a3_reencode.jpg"), ids.get("a4_half.png")
+    want = [os.path.join(images, n).lower() for n in ("a2_copy.jpg", "a3_reencode.jpg")]
+
+    rep = invoke(cdp, "copy_files", {"fileIds": [a2_id, a3_id], "cut": False})
+    on_clip = clipboard_files()
+    step(
+        "copy_files puts the files on the clipboard",
+        isinstance(rep, dict)
+        and rep.get("copied") == [a2_id, a3_id]
+        and rep.get("cut") is False
+        and [p.lower() for p in on_clip] == want,
+        json.dumps(rep) + f"; clipboard: {json.dumps(on_clip)}",
+    )
+
+    rep = invoke(cdp, "copy_files", {"fileIds": [qid, a2_id], "cut": True})
+    skipped = rep.get("skipped", []) if isinstance(rep, dict) else []
+    step(
+        "cut skips the search image",
+        isinstance(rep, dict)
+        and rep.get("copied") == [a2_id]
+        and rep.get("cut") is True
+        and any(s.get("fileId") == qid and s.get("reason") == "the search image is kept" for s in skipped),
+        json.dumps(rep),
+    )
+
+    # A paste elsewhere, done by Python: the file leaves the scanned folder.
+    pasted = os.path.join(os.path.dirname(images), "pasted")
+    os.makedirs(pasted, exist_ok=True)
+    shutil.move(os.path.join(images, "a4_half.png"), os.path.join(pasted, "a4_half.png"))
+    gone = invoke(cdp, "sync_missing")
+    res = invoke(cdp, "get_results")
+    listed = [f["id"] for f in res.get("files", [])] if isinstance(res, dict) else []
+    step(
+        "sync_missing drops a moved file",
+        gone == [a4_id] and a4_id not in listed and qid in listed,
+        f"sync_missing {json.dumps(gone)}; files {json.dumps(listed)}",
     )
 
 

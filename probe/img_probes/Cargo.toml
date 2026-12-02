@@ -13,6 +13,7 @@ publish = false
 dupimg = { path = "../../img" }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rayon = "1"
+fast_image_resize = "6.1.0"
 
 [profile.release]
 opt-level = 3

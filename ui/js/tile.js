@@ -29,7 +29,7 @@ export function exactMark(cls, text = "Exact copy", title) {
 export function relationBadge(m) {
   switch (m.relation) {
     case "query": return h("span", { class: "badge query", title: "The image you searched for. It is never ticked or deleted." }, "Search image");
-    case "reference": return h("span", { class: "badge best", title: "The best copy of this group" }, "Best");
+    case "reference": return h("span", { class: "badge best", title: "The copy that the Keep rule keeps" }, "Best");
     case "exact": return exactMark("badge exact", "Exact copy", `Byte-identical to ${m.refLabel || "the best copy"}`);
     case "similar": return h("span", { class: "badge similar" }, `Similar ${formatPercent(m.similarity)}`);
     default: return null;

@@ -59,7 +59,13 @@ pub fn match_query(query: &FileRecord, files: &[FileRecord], params: &Params) ->
                 continue;
             };
             // compare(a, b) reports T with T(a) ~ b: here T(query) ~ file.
-            match compare(q, &Hashes::of(&f.fp), params) {
+            match compare(
+                q,
+                &query.fp.detail,
+                &Hashes::of(&f.fp),
+                &f.fp.detail,
+                params,
+            ) {
                 Some(d) => (d.match_pct(), false, d.transform),
                 None => continue,
             }
@@ -132,7 +138,7 @@ pub fn match_query(query: &FileRecord, files: &[FileRecord], params: &Params) ->
 mod tests {
     use super::*;
     use crate::model::Fingerprint;
-    use crate::similarity::tests::{apply, asymmetric};
+    use crate::similarity::tests::{FLAT, apply, asymmetric, compare};
 
     fn fp(h: &Hashes, content: u8, w: u32) -> Fingerprint {
         Fingerprint {
@@ -145,6 +151,7 @@ mod tests {
             phash: h.variants[0].1,
             colour: h.colour,
             variants: h.variants,
+            detail: FLAT,
         }
     }
 

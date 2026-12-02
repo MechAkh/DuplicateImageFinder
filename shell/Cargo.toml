@@ -12,6 +12,9 @@ windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    # Files on the clipboard (clipboard.rs).
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     # The bin settings (binlimit); SHELLEXECUTEINFOW is also gated on it.
     "Win32_System_Registry",
     "Win32_UI_Shell",
@@ -33,3 +36,8 @@ windows = { version = "0.62.2", features = [
 [[example]]
 name = "shell_recycle"
 path = "../probe/shell_recycle.rs"
+
+# Probe: files on the real clipboard (overwrites the user's clipboard; run by hand).
+[[example]]
+name = "shell_clipboard"
+path = "../probe/shell_clipboard.rs"

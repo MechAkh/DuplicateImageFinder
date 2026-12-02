@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::index::{Cancelled, CostEstimate, SearchPath, Tuning, estimate, search};
-use crate::model::{FileEntry, Fingerprint, Group, Member, SearchData, Transform};
+use crate::model::{Detail, FileEntry, Fingerprint, Group, Member, SearchData, Transform};
 use crate::similarity::{Hashes, PairDist, Params};
 
 /// A fingerprinted file, the input of grouping.
@@ -115,13 +115,13 @@ fn union(parent: &mut [usize], a: usize, b: usize) {
 
 /// Builds the units in rank order (unit index = rank). Files are first put
 /// in rank order; exact sets (same content hash) and decodable files with
-/// identical (dHash, pHash, colour) are merged.
+/// identical (dHash, pHash, colour, detail grid) are merged.
 fn build_units(files: &[FileRecord], order: &[usize]) -> Vec<Unit> {
     let n = order.len();
     // Work in rank positions so every tie-break is by rank.
     let mut parent: Vec<usize> = (0..n).collect();
     let mut by_content: HashMap<[u8; 32], usize> = HashMap::new();
-    let mut by_hash: HashMap<(u64, u64, [u8; 48]), usize> = HashMap::new();
+    let mut by_hash: HashMap<(u64, u64, [u8; 48], Detail), usize> = HashMap::new();
     for (pos, &fi) in order.iter().enumerate() {
         let fp = &files[fi].fp;
         match by_content.get(&fp.content_hash) {
@@ -131,7 +131,7 @@ fn build_units(files: &[FileRecord], order: &[usize]) -> Vec<Unit> {
             }
         }
         if fp.decodable {
-            let key = (fp.dhash, fp.phash, fp.colour);
+            let key = (fp.dhash, fp.phash, fp.colour, fp.detail);
             match by_hash.get(&key) {
                 Some(&p) => union(&mut parent, p, pos),
                 None => {
@@ -156,21 +156,24 @@ fn build_units(files: &[FileRecord], order: &[usize]) -> Vec<Unit> {
 }
 
 /// Ranks the files, builds the units and returns them with the searchable
-/// unit indices and their hashes (from the best decodable file of each
-/// unit), all in rank order.
-fn searchable(files: &[FileRecord]) -> (Vec<Unit>, Vec<usize>, Vec<Hashes>) {
+/// unit indices, their hashes and their detail grids (from the best
+/// decodable file of each unit), all in rank order.
+#[allow(clippy::type_complexity)]
+fn searchable(files: &[FileRecord]) -> (Vec<Unit>, Vec<usize>, Vec<Hashes>, Vec<Detail>) {
     let mut order: Vec<usize> = (0..files.len()).collect();
     order.sort_by(|&a, &b| rank_cmp(&files[a], &files[b]).then(a.cmp(&b)));
     let units = build_units(files, &order);
     let mut search_units: Vec<usize> = Vec::new();
     let mut hashes: Vec<Hashes> = Vec::new();
+    let mut details: Vec<Detail> = Vec::new();
     for (u, unit) in units.iter().enumerate() {
         if let Some(&f) = unit.files.iter().find(|&&f| files[f].fp.decodable) {
             search_units.push(u);
             hashes.push(Hashes::of(&files[f].fp));
+            details.push(files[f].fp.detail);
         }
     }
-    (units, search_units, hashes)
+    (units, search_units, hashes, details)
 }
 
 /// The search cost estimate for these files, without running the search
@@ -180,7 +183,7 @@ pub fn estimate_search(
     params: &Params,
     tuning: &Tuning,
 ) -> Option<CostEstimate> {
-    let (_, _, hashes) = searchable(files);
+    let (_, _, hashes, _) = searchable(files);
     estimate(&hashes, params, tuning)
 }
 
@@ -194,12 +197,19 @@ pub fn group_files(
     progress: &GroupProgress,
 ) -> Result<(Vec<DraftGroup>, GroupStats), Cancelled> {
     let t0 = Instant::now();
-    let (units, search_units, hashes) = searchable(files);
+    let (units, search_units, hashes, details) = searchable(files);
     let build_ms = t0.elapsed().as_millis() as u64;
 
     let t1 = Instant::now();
     let (pairs, path, estimate) = if hashes.len() >= 2 {
-        let out = search(&hashes, params, tuning, cancel, &progress.searched)?;
+        let out = search(
+            &hashes,
+            &details,
+            params,
+            tuning,
+            cancel,
+            &progress.searched,
+        )?;
         (out.pairs, Some(out.path), out.estimate)
     } else {
         (Vec::new(), None, None)
@@ -336,6 +346,7 @@ pub fn file_entry(id: u32, rec: &FileRecord) -> FileEntry {
         search: Some(SearchData {
             content_hash: rec.fp.content_hash,
             hashes: rec.fp.decodable.then(|| Hashes::of(&rec.fp)),
+            detail: rec.fp.detail,
         }),
     }
 }
@@ -411,10 +422,15 @@ pub fn finalize(files: &[FileRecord], drafts: &[DraftGroup]) -> (Vec<FileEntry>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::tests::{Rng, clustered};
-    use crate::similarity::compare;
+    use crate::index::tests::{Rng, clustered_detail};
+    use crate::similarity::compare as compare_detail;
+    use crate::similarity::tests::{FLAT, compare};
 
     pub(crate) fn fp_from(h: &Hashes, content: u64, w: u32) -> Fingerprint {
+        fp_with(h, &FLAT, content, w)
+    }
+
+    fn fp_with(h: &Hashes, detail: &Detail, content: u64, w: u32) -> Fingerprint {
         let mut ch = [0u8; 32];
         ch[..8].copy_from_slice(&content.to_le_bytes());
         Fingerprint {
@@ -427,6 +443,7 @@ mod tests {
             phash: h.variants[0].1,
             colour: h.colour,
             variants: h.variants,
+            detail: *detail,
         }
     }
 
@@ -551,6 +568,37 @@ mod tests {
     }
 
     #[test]
+    fn same_hashes_different_detail_are_two_units() {
+        // Equal hashes and colour but a local edit in the detail grid: not
+        // one unit, and at 100 % not one group.
+        let h = hashes(42, 43);
+        let a = crate::similarity::tests::grid(1);
+        let mut b = a;
+        for i in [100usize, 101, 116, 117] {
+            b[i] = b[i].saturating_add(30);
+        }
+        let files = vec![
+            rec("a.jpg", 100, fp_with(&h, &a, 1, 50)),
+            rec("b.jpg", 200, fp_with(&h, &b, 2, 50)),
+        ];
+        let (g, stats) = group_files(
+            &files,
+            &Params::new(100, false),
+            &Tuning::default(),
+            &AtomicBool::new(false),
+            &GroupProgress::default(),
+        )
+        .unwrap();
+        assert_eq!(stats.units, 2);
+        assert!(g.is_empty(), "a local difference is not 100 %");
+        // At 90 % they group, below 100 %.
+        let g = run(&files, 90, false);
+        assert_eq!(g.len(), 1);
+        let pct = g[0].members[1].match_pct;
+        assert!((90.0..100.0).contains(&pct), "{pct}");
+    }
+
+    #[test]
     fn reference_and_member_order() {
         let base = hashes(0, 0);
         let near1 = hashes(0b1, 0b1); // 98.4
@@ -638,8 +686,9 @@ mod tests {
     fn synthetic_files(n: usize, seed: u64, t: bool) -> Vec<FileRecord> {
         let mut r = Rng(seed);
         let mut out = Vec::new();
-        for (i, h) in clustered(n, seed, t).iter().enumerate() {
-            let mut fp = fp_from(h, 1_000_000 + i as u64, 100 + r.below(4) as u32 * 50);
+        let (units, details) = clustered_detail(n, seed, t);
+        for (i, (h, d)) in units.iter().zip(&details).enumerate() {
+            let mut fp = fp_with(h, d, 1_000_000 + i as u64, 100 + r.below(4) as u32 * 50);
             if r.below(20) == 0 {
                 fp = Fingerprint::undecodable(fp.content_hash, "HEIC");
             }
@@ -664,6 +713,7 @@ mod tests {
                 "needs real groups"
             );
             let mut seen = std::collections::HashSet::new();
+            let mut lowered = 0;
             for g in &groups {
                 assert!(g.members.len() >= 2);
                 for (i, x) in g.members.iter().enumerate() {
@@ -673,7 +723,14 @@ mod tests {
                         let ok = fx.content_hash == fy.content_hash
                             || (fx.decodable
                                 && fy.decodable
-                                && compare(&Hashes::of(fx), &Hashes::of(fy), &p).is_some());
+                                && compare_detail(
+                                    &Hashes::of(fx),
+                                    &fx.detail,
+                                    &Hashes::of(fy),
+                                    &fy.detail,
+                                    &p,
+                                )
+                                .is_some());
                         assert!(ok, "{} vs {}", files[x.file].path, files[y.file].path);
                     }
                 }
@@ -683,15 +740,31 @@ mod tests {
                     let f = &files[m.file].fp;
                     if f.content_hash == r.content_hash {
                         assert!(m.exact && m.match_pct == 100.0);
-                    } else if (f.dhash, f.phash, f.colour) == (r.dhash, r.phash, r.colour) {
+                    } else if (f.dhash, f.phash, f.colour, f.detail)
+                        == (r.dhash, r.phash, r.colour, r.detail)
+                    {
                         assert_eq!(m.match_pct, 100.0);
                     } else {
-                        let d = compare(&Hashes::of(r), &Hashes::of(f), &p).unwrap();
+                        let d = compare_detail(
+                            &Hashes::of(r),
+                            &r.detail,
+                            &Hashes::of(f),
+                            &f.detail,
+                            &p,
+                        )
+                        .unwrap();
                         assert_eq!(m.match_pct, d.match_pct());
                         assert_eq!(m.transform, d.transform);
+                        if d.detail < 1000 {
+                            lowered += 1;
+                        }
                     }
                 }
             }
+            assert!(
+                lowered > 0,
+                "mm {mm}: needs members the detail check lowered"
+            );
             // Every exact set is fully inside one group.
             let mut by_hash: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
             for (i, f) in files.iter().enumerate() {

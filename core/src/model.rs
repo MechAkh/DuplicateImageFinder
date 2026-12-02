@@ -5,6 +5,13 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Side of the detail grid.
+pub const DETAIL_N: usize = 16;
+
+/// The 16x16 grey detail grid of a fingerprint, row-major, oriented like the
+/// base (DESIGN section 3).
+pub type Detail = [u8; DETAIL_N * DETAIL_N];
+
 /// The per-file fingerprint produced by the image crate (DESIGN section 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fingerprint {
@@ -26,6 +33,9 @@ pub struct Fingerprint {
     pub colour: [u8; 48],
     /// (dHash, pHash) of T_k(base) for k = 0..7.
     pub variants: [(u64, u64); 8],
+    /// 16x16 grey grid (Lanczos3 of the 32x32 base), row-major, oriented;
+    /// the input of the detail check. All zero if not decodable.
+    pub detail: Detail,
 }
 
 impl Fingerprint {
@@ -41,6 +51,7 @@ impl Fingerprint {
             phash: 0,
             colour: [0; 48],
             variants: [(0, 0); 8],
+            detail: [0; DETAIL_N * DETAIL_N],
         }
     }
 }
@@ -348,6 +359,8 @@ pub struct SearchData {
     pub content_hash: [u8; 32],
     /// The search hashes; `None` when the file is not decodable.
     pub hashes: Option<crate::similarity::Hashes>,
+    /// The detail grid (all zero when the file is not decodable).
+    pub detail: Detail,
 }
 
 /// One member of a group.

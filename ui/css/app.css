@@ -373,3 +373,7 @@ select option { background: var(--surface); color: var(--text); }
 .q-title { overflow-wrap: anywhere; }
 .hero-actions { justify-content: center; gap: 10px; }
 .hero .btn .ico { color: inherit; } /* the hero's accent icon rule made the plus invisible on the accent button */
+
+/* Delete permanently (2.4.0): quiet, less prominent than Delete; the danger colour shows on hover and focus */
+.btn.danger-quiet:hover:not(:disabled), .btn.danger-quiet:focus-visible { color: var(--text); border-color: var(--danger); }
+.btn.danger-quiet.busy:disabled { opacity: .8; cursor: progress; }

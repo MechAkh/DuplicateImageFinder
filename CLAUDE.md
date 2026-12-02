@@ -5,7 +5,7 @@ This file guides Claude Code when working in this repository.
 > Cross-project conventions and machine facts shared with the sibling
 > projects live in the parent folder's `..\CLAUDE.md`, not here. This file
 > covers only what is specific to **this** project: Duplicate Image Finder
-> V2 (Rust + Tauri 2, version 2.2.0). V1 is `..\DuplicateImageFinder`
+> V2 (Rust + Tauri 2, version 2.4.0). V1 is `..\DuplicateImageFinder`
 > (Python + Tk). The UI is shared with `..\DuplicateVideoFinderV2` (see
 > "App family").
 
@@ -24,10 +24,10 @@ build.bat
 ```powershell
 # Tests: all crates, or one crate at a time
 cargo test --workspace
-cargo test -p dupcore     # 83 tests
+cargo test -p dupcore     # 100 tests
 cargo test -p dupimg      # 24 tests
-cargo test -p dupshell    # 11 tests
-cargo test -p dupapp      # 16 tests
+cargo test -p dupshell    # 18 tests, 1 ignored (it writes the real clipboard)
+cargo test -p dupapp      # 27 tests
 
 # Lint and format
 cargo clippy --workspace --all-targets -- -D warnings
@@ -44,17 +44,20 @@ py -3 -m http.server 5179 --directory ui
   Bin and restore them.
 - The smoke test starts the exe with remote debugging on port 9341 at
   `--window-pos=2700,120`, scans generated images, checks groups,
-  thumbnails, delete and undo, then a find-by-image scan, and saves
+  thumbnails, delete and undo, then a find-by-image scan and copy/cut
+  (it overwrites the clipboard and leaves one space on it), and saves
   `probe\out\app_smoke.png` and `probe\out\app_smoke_query.png`.
 - The smoke test finds the UI by these stable DOM hooks; keep them when the
   UI changes: `#add-folders`, `#folder-list .folder`, `#scan-btn`,
   `#panel`, `#glist`, `section.group`, `.tile[data-id]`, `.tile .tick`,
   `#summary`, `#opt-transforms`, `#opt-threshold`, `#tile-size`,
   `#delete-btn`, `#undo-btn`, `#viewer`, `#fatal` (the error page),
-  `#mode-dup`, `#mode-image`, `#query-slot`, `#pick-image`, `#clear-image`.
-- Mock switches in the query string: `?mock=results,large,slow,none,fail,errors,cmderr,query`
+  `#mode-dup`, `#mode-image`, `#query-slot`, `#pick-image`, `#clear-image`,
+  `#keep-rule`, `#select-exact-btn`, `#delete-perm-btn`.
+- Mock switches in the query string: `?mock=results,large,slow,none,fail,errors,cmderr,query,moved`
   and `groups=N` (`?mock=query` starts in find-by-image mode with a result;
-  `?mock=query,none` shows its no-match state). Inside the app the mock loads only with `?mock`; without
+  `?mock=query,none` shows its no-match state; `moved` makes
+  `sync_missing` return the files of the last cut once). Inside the app the mock loads only with `?mock`; without
   the backend the app shows an error page.
 - On this PC, run every test suite, and anything that starts programs,
   through the window guard:
@@ -69,14 +72,15 @@ py -3 -m http.server 5179 --directory ui
 ## Architecture
 
 ```
-Cargo.toml          workspace: core, img, shell, app (version 2.2.0, edition 2024)
+Cargo.toml          workspace: core, img, shell, app (version 2.4.0, edition 2024)
 build.bat           release build → dist\DuplicateImageFinderV2.exe
 core\   dupcore     engine, no GUI: discover, similarity, index (MIH/brute),
                     group, query (find by image), select (auto-select), cache
                     (SQLite), settings, scan
 img\    dupimg      decode (WIC, jpeg-decoder, image), hashes, thumbnails
 shell\  dupshell    Recycle Bin (IFileOperation, pre-check, restore),
-                    Explorer reveal, open
+                    Explorer reveal, open, clipboard (files for Paste in
+                    Explorer)
 app\    dupapp      Tauri 2 app: backend.rs (all logic, no Tauri types),
                     main.rs (commands, events, window), thumbproto.rs
                     (thumb:// protocol), fingerprint.rs, paths.rs, args.rs,
@@ -107,9 +111,13 @@ probe\              probes and benchmarks
 - **`docs\DESIGN.md` is the design authority**, with the measured
   constants. When code and DESIGN.md disagree, fix one of them on purpose.
 - Probes (`probe\`): `shell_recycle.rs` (Recycle Bin behaviour, cases 1–7,
-  including the too-big file), `shell_send2trash_v1.py` (V1's delete path),
+  including the too-big file), `shell_clipboard.rs` (files on the clipboard,
+  with and without an owner window), `shell_send2trash_v1.py` (V1's delete
+  path),
   `img_probes\` (decoder speed and accuracy, colour gate calibration,
-  codecs), `img_throughput_v1.py` (V2 vs V1 speed, needs V1's `.venv`),
+  codecs, `img_detail` for the detail check, output in
+  `probe\out\detail\`), `img_throughput_v1.py` (V2 vs V1 speed, needs V1's
+  `.venv`),
   `core_bench_group\` (search and grouping benchmark), `app_make_images.rs`
   (test images for the smoke test), `app_smoke.py`.
 
@@ -131,6 +139,18 @@ recorded as a known difference in both CLAUDE.md files.
     "Image" section of the sidebar, `pick_image` / `resolve_drop_image`, and
     the one-group result whose reference is the search image. The video
     finder has no such mode.
+  - **Copy and cut files** (2.3.0) exist only here: the menu items
+    "Copy" / "Cut", Ctrl+C / Ctrl+X on a tile, `copy_files` and
+    `sync_missing`. All of it is in `results.js`, `viewer.js`, `api.js`
+    and `mock.js`; no shared file changed.
+  - **Best follows the Keep rule, Select exact copies and Delete
+    permanently** (2.4.0) exist only here: `set_keep_rule`,
+    `select_exact`, `delete_files_permanently`, the buttons
+    `#select-exact-btn` and `#delete-perm-btn`, the menu item "Delete
+    permanently…", Shift+Delete and the `.btn.danger-quiet` style. All of
+    it is in `index.html`, `results.js`, `tile.js` (the Best tooltip),
+    `api.js`, `mock.js` and the image-finder section of `app.css`; no
+    shared file changed.
   - `grouplist.js`: 4 lines differ here. A group may carry optional
     `labels` (`title`, `count`, `keep`, `keepTitle`) from `api.js`, used for
     the "Matches for <name>" header. Without `labels` the file behaves as in
@@ -155,16 +175,31 @@ recorded as a known difference in both CLAUDE.md files.
 - **Every fast path keeps its brute-force cross-check test.** The MIH index
   is checked against all-pairs search; do not weaken or delete that test.
   It is the only proof that MIH finds exactly the brute-force set.
-- **Deletion is Recycle Bin only.** The `PreDeleteItem` flag check **and**
-  the bin-size/NukeOnDelete pre-check both stay. The flag check alone
-  misses a file that is too big for the bin, which Windows then deletes
-  permanently (probe case 7).
+- **The Recycle Bin path never deletes permanently by itself.**
+  `delete_files` keeps the `PreDeleteItem` flag check **and** the
+  bin-size/NukeOnDelete pre-check. The flag check alone misses a file that
+  is too big for the bin, which Windows then deletes permanently (probe
+  case 7). A permanent delete happens only through
+  `delete_files_permanently`, which the UI calls only after its danger
+  confirm dialog (focus on Cancel, no "do not ask again"). It has no undo,
+  refuses the search image and a changed file like `delete_files`, and
+  never clears a read-only attribute (DESIGN section 15).
+- **Best is the copy the current Keep rule keeps.** The backend holds the
+  current rule (`set_keep_rule`, `auto_select`); `present_view` builds
+  every view from the stored result under it, ties go to the rank (never
+  to the member order), and `auto_select` == every member but member 0 of
+  that view (DESIGN section 7). Find by image: Best is the search image.
 - **Undo restores the exact recorded `$R` item, never by path.** A restore
   by path can bring back an older recycled file with the same path (V1's
   bug).
-- **Any change to fingerprint output bumps `dupimg::ALGO_VERSION`** (now 2):
-  decode, orientation, grey base, hashes, colour grid. The cache rejects
-  rows from another version; without the bump it serves stale fingerprints.
+- **Any change to fingerprint output bumps `dupimg::ALGO_VERSION`** (now 3,
+  the detail grid): decode, orientation, grey base, hashes, colour grid,
+  detail grid. The cache rejects rows from another version; without the
+  bump it serves stale fingerprints.
+- **The detail-check constants come from the detail probe** (floor 3.5,
+  slope 3, scale 2; DESIGN sections 4 and 11). The detail grids stay out of
+  the search's hot loop: they are read only after the hash and colour gates
+  pass.
 - **The colour-gate and search cost-model constants come from probes**
   (DESIGN sections 4, 5 and 11). Change them only with a new probe run, and
   update DESIGN.md with the new numbers.
@@ -173,6 +208,12 @@ recorded as a known difference in both CLAUDE.md files.
   `auto_select` never returns it, and the UI gives its tile no tick box.
   Each file is compared with the search image only (linear, no MIH index);
   DESIGN section 13 and `docs\IPC.md` "Find by image".
+- **Copy and cut move nothing in the app.** `copy_files` only puts the
+  file list on the clipboard (`CF_HDROP` + `Preferred DropEffect`);
+  Explorer does the copy or the move on Paste. The search image is never
+  cut. Files that left the disk are found by `sync_missing` and left out
+  like deleted files, without an undo entry (DESIGN section 14). No test
+  in `cargo test` may write the real clipboard: the user works on this PC.
 - **The scan uses the global rayon pool** (`ScanOptions.threads = None`).
   dupimg keeps one COM init and one WIC factory per worker thread, for the
   thread's life (DESIGN section 3).

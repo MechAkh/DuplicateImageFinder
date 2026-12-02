@@ -2,15 +2,52 @@
 
 Find duplicate and near-duplicate images across any number of folders,
 review them group by group, mark the copies you do not want, and move them
-to the **Recycle Bin**. Nothing is ever deleted permanently, and Undo puts
-the files back where they were.
+to the **Recycle Bin**, and Undo puts the files back where they were.
+Nothing is deleted permanently unless you choose **Delete permanently** and
+confirm it.
 
 V2 is a rewrite of the Python/Tk app in Rust and Tauri 2. It is one
-standalone Windows `.exe` (Windows 10/11, x64), version 2.2.0.
+standalone Windows `.exe` (Windows 10/11, x64), version 2.4.0.
 
 ![Results view, dark theme, two duplicate groups](docs/screenshot.png)
 
 ---
+
+## What's new in 2.4.0
+
+- **Best follows the Keep rule.** The **Best** copy of each group (the
+  first tile) is now the file that the **Keep:** rule keeps. Change the
+  rule and the groups show the new Best at once; your ticks stay as they
+  are. **Auto-select** ticks every file except Best.
+- **Select exact copies.** A new button beside Auto-select ticks only the
+  byte-identical copies and keeps one file of each identical set (Best,
+  when it is in the set). It also works in **Find by image**, where it
+  never ticks the search image.
+- **Delete permanently.** For files that cannot go to the Recycle Bin:
+  **Delete permanently…** in the action bar, in the tile menu, or
+  <kbd>Shift</kbd>+<kbd>Delete</kbd>. A warning always comes first (the
+  focus is on Cancel). The files are removed from the disk and **Undo
+  cannot restore them**. A read-only or locked file is left alone.
+
+## What's new in 2.3.0
+
+**Copy and cut images to paste in Explorer.** In the results of both
+modes, right-click an image and choose **Copy** or **Cut**, then paste in
+any Explorer window, on the desktop or in a file dialog.
+
+- A right click on a **ticked** image acts on every ticked image (the menu
+  says "Copy 5 files"). A right click on an image that is not ticked acts
+  on that image only.
+- <kbd>Ctrl</kbd>+<kbd>C</kbd> and <kbd>Ctrl</kbd>+<kbd>X</kbd> do the
+  same for the focused image. In the large viewer,
+  <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the image shown.
+- **Copy** leaves the files where they are. **Cut** moves them when you
+  paste: until then nothing happens to them. After the paste, the moved
+  files leave the list when you come back to the app.
+- The app itself moves and deletes nothing here; Explorer does the copy
+  or the move. A move is not in the app's Undo (use
+  <kbd>Ctrl</kbd>+<kbd>Z</kbd> in Explorer).
+- In **Find by image**, the search image can be copied but not cut.
 
 ## What's new in 2.2.0
 
@@ -185,8 +222,8 @@ were skipped are counted too.
   with the settings.
 
 Each group is a card. Its images wrap into rows, like a contact sheet; a
-large group is read by scrolling down, never sideways. The best copy is
-first and has a **Best** chip. The other copies show **Exact copy** (with
+large group is read by scrolling down, never sideways. The copy that the
+**Keep:** rule keeps is first and has a **Best** chip. The other copies show **Exact copy** (with
 an "=" mark; the bytes are identical) or **Similar N %**. A rotated or
 mirrored copy has a chip that says how it is turned. Each image is fitted
 in a 4:3 frame; the caption shows the file name, folder, size, date,
@@ -195,8 +232,8 @@ with its format name.
 
 Click a tile to focus it. Right-click a tile (or press the context-menu
 key, or <kbd>Shift</kbd>+<kbd>F10</kbd>) for: **View larger**, **Open**,
-**Show in Explorer**, **Copy path**, **Keep this one**, **Tick** or
-**Untick**.
+**Show in Explorer**, **Copy path**, **Copy**, **Cut**, **Keep this one**,
+**Tick** or **Untick**, and **Delete permanently…**.
 
 **View larger**, <kbd>Enter</kbd> or a double-click opens the large viewer.
 For a copy that is not the best one, it opens side by side with the best
@@ -226,7 +263,12 @@ For all groups, use the action bar: choose a rule under **Keep:** and click
 | Oldest              | the oldest file                          |
 | Prefer a folder…    | a file inside the folder you choose      |
 
-Auto-select always keeps one file per group.
+Auto-select always keeps one file per group: the **Best** copy. The rule
+also chooses Best, so a change of the rule shows the new Best at once
+(ties go to the highest resolution, then the largest file, then the path).
+
+**Select exact copies** ticks only byte-identical copies and keeps one
+file of each identical set.
 
 The action bar also has **Select all** (every copy except the first of each
 group), **Clear** (all ticks) and the selection summary (the number of
@@ -235,8 +277,8 @@ ticked files and their size).
 ### 4. Delete and undo
 
 **Delete** in the action bar (or the <kbd>Delete</kbd> key) moves the
-ticked files to the Recycle Bin, after a confirmation. There is no
-permanent delete in the app. While a large delete runs, the button shows
+ticked files to the Recycle Bin, after a confirmation. It never deletes
+permanently. While a large delete runs, the button shows
 that it is busy. Files that are refused or fail stay in place and ticked,
 and the notice lists each one with its reason.
 
@@ -254,6 +296,11 @@ Windows would delete it permanently:
 - the file is at least 90 % of the bin's maximum size.
 
 A file that changed (size or modified time) since the scan is refused too.
+
+For a file that the Recycle Bin refuses, use **Delete permanently…** (the
+button beside Delete, the tile menu, or <kbd>Shift</kbd>+<kbd>Delete</kbd>).
+It asks first, removes the files from the disk, and has **no undo**. A
+read-only or locked file stays in place and the notice says why.
 
 ### Keyboard
 
@@ -276,6 +323,7 @@ Anywhere in the window:
 | <kbd>Ctrl</kbd>+<kbd>F</kbd>           | Jump to the path filter                       |
 | <kbd>Esc</kbd> (in the filter)         | Clear the filter                              |
 | <kbd>Delete</kbd>                     | Delete the ticked files to the Recycle Bin (not in a text field or the folder list) |
+| <kbd>Shift</kbd>+<kbd>Delete</kbd>     | Delete the ticked files permanently, after a warning; no undo |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd>           | Undo the last delete (not in a text field)    |
 | <kbd>Delete</kbd> / <kbd>Backspace</kbd> (folder list) | Remove the selected folder   |
 
@@ -323,12 +371,19 @@ installed: HEIC/HEIF/AVIF, JPEG XL, JPEG XR and camera RAW.
 - a 32×32 grey base;
 - a dHash and a pHash, 64 bits each;
 - a 4×4 RGB colour grid;
-- the hashes of all 8 rotations and mirrorings.
+- the hashes of all 8 rotations and mirrorings;
+- a 16×16 grey detail grid.
 
 **Pair test.** Two images match when both hashes are within
 `round(64 × (1 − m/100))` bits of each other (6 bits at 90 %), **and** their
 colour grids are within `0.03 + (100 − m) × 0.002` (0.05 at 90 %, range
 0.03–0.09). Here `m` is the minimum match. The colour gate is new in V2.
+A **detail check** then compares the detail grids: a copy with a
+watermark, logo or caption of about 1 % of the image or more reads below
+100 % in almost every case measured (DESIGN.md sections 4 and 11);
+the shown match is the lower of the hash match and the detail match. The
+first scan after this update fingerprints every file again, because the
+cache needs the new grid.
 
 **Candidate search.** Brute force with hardware POPCNT, or multi-index
 hashing when a measured cost model says it is cheaper (high minimum match,
@@ -446,7 +501,7 @@ These V1 bugs are fixed in V2:
 ## Project layout
 
 ```
-Cargo.toml          workspace: core, img, shell, app (version 2.2.0, edition 2024)
+Cargo.toml          workspace: core, img, shell, app (version 2.4.0, edition 2024)
 build.bat           release build → dist\DuplicateImageFinderV2.exe
 core\   dupcore     engine, no GUI: discover, similarity, index (MIH/brute),
                     group, select (auto-select), cache (SQLite), settings, scan

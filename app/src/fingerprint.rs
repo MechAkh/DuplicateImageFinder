@@ -20,6 +20,7 @@ pub fn to_core(f: ImageFingerprint) -> Fingerprint {
         phash,
         colour,
         variants,
+        detail,
     } = f;
     Fingerprint {
         content_hash,
@@ -31,6 +32,7 @@ pub fn to_core(f: ImageFingerprint) -> Fingerprint {
         phash,
         colour,
         variants,
+        detail,
     }
 }
 
@@ -62,6 +64,7 @@ mod tests {
         for (k, v) in variants.iter_mut().enumerate() {
             *v = (0x1111 * (k as u64 + 1), 0xA0A0_0000 + k as u64);
         }
+        let detail: [u8; 256] = std::array::from_fn(|i| (i * 7 + 3) as u8);
         let src = ImageFingerprint {
             content_hash,
             decodable: true,
@@ -72,6 +75,7 @@ mod tests {
             phash: 0x0123_4567_89AB_CDEF,
             colour,
             variants,
+            detail,
         };
         let fp = to_core(src.clone());
         assert_eq!(fp.content_hash, content_hash);
@@ -82,6 +86,7 @@ mod tests {
         assert_eq!(fp.phash, 0x0123_4567_89AB_CDEF);
         assert_eq!(fp.colour, colour);
         assert_eq!(fp.variants, variants);
+        assert_eq!(fp.detail, detail);
 
         let undecodable = to_core(ImageFingerprint {
             decodable: false,

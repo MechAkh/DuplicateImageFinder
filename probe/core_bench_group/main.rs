@@ -10,10 +10,10 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use dupcore::Fingerprint;
 use dupcore::group::{FileRecord, GroupProgress, group_files};
 use dupcore::index::{SearchPath, Tuning};
 use dupcore::similarity::Params;
+use dupcore::{DETAIL_N, Detail, Fingerprint};
 
 struct Rng(u64);
 impl Rng {
@@ -34,6 +34,29 @@ impl Rng {
         }
         v
     }
+}
+
+/// A detail grid that every dihedral transform maps onto itself (a function of
+/// the distance from the centre), so a rotated near copy keeps its pairs: the
+/// benchmark measures the cost of the detail check, not a change in the pair
+/// set. Drawn from its own generator, so the hashes stay as before.
+fn detail_of(id: u64) -> Detail {
+    let mut r = Rng(id ^ 0x5DEE_CE66_D1CE_0000);
+    let (a, b, c) = (40 + r.below(80), 1 + r.below(4), r.below(30));
+    std::array::from_fn(|i| {
+        let (x, y) = (
+            (i % DETAIL_N) as i64 * 2 - 15,
+            (i / DETAIL_N) as i64 * 2 - 15,
+        );
+        let d2 = (x * x + y * y) as u64;
+        (a + (d2 * b / 8) % 90 + c) as u8
+    })
+}
+
+/// The grid of a near copy: the base grid with noise of +-2 per cell.
+fn noisy(d: &Detail, id: u64) -> Detail {
+    let mut r = Rng(id ^ 0x0BAD_5EED_0000_0000);
+    d.map(|v| (i64::from(v) + r.below(5) as i64 - 2).clamp(0, 255) as u8)
 }
 
 fn base_fp(r: &mut Rng, id: u64) -> Fingerprint {
@@ -58,6 +81,7 @@ fn base_fp(r: &mut Rng, id: u64) -> Fingerprint {
         phash: variants[0].1,
         colour,
         variants,
+        detail: detail_of(id),
     }
 }
 
@@ -84,6 +108,7 @@ fn near_copy(r: &mut Rng, b: &Fingerprint, id: u64, rotate: bool) -> Fingerprint
     f.width = 2000;
     f.height = 1500;
     f.content_hash[..8].copy_from_slice(&id.to_le_bytes());
+    f.detail = noisy(&b.detail, id);
     f
 }
 

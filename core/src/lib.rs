@@ -28,4 +28,4 @@ pub use cache::Cache;
 pub use discover::resolve_drop;
 pub use model::*;
 pub use scan::{Fingerprinter, ScanOptions, ScanOutcome, run_scan};
-pub use select::{auto_select, present_view};
+pub use select::{auto_select, present_view, select_exact};

@@ -16,7 +16,10 @@ use std::io::Read;
 use std::path::Path;
 
 pub use decode::{JpegMode, MIN_SIDE as DECODE_MIN_SIDE};
-pub use hash::{BASE_N, Base, colour_dist, dhash, phash, transform_base, variants};
+pub use hash::{
+    BASE_N, Base, DETAIL_N, Detail, colour_dist, detail_grid, dhash, phash, transform_base,
+    variants,
+};
 pub use pixels::transform_buffer;
 pub use thumbs::{
     BUCKETS, DEFAULT_THUMB_BUDGET, JPEG_QUALITY, ThumbCache, ThumbError, Thumbnail, bucket,
@@ -31,7 +34,8 @@ use decode::{Need, Source};
 /// steps 2-8 that alters output; the cache rejects rows of another version.
 /// 2: one decode size rule for every path (S = [`DECODE_MIN_SIDE`] = 256),
 /// WIC's JPEG codec with DCT scaling, no Fant pre-scale before the base.
-pub const ALGO_VERSION: u32 = 2;
+/// 3: the 16×16 detail grid ([`detail_grid`]) for the detail check.
+pub const ALGO_VERSION: u32 = 3;
 
 /// Files above this size are hashed by streaming and decoded from the path.
 pub(crate) const LARGE_FILE: u64 = 512 * 1024 * 1024;
@@ -58,6 +62,9 @@ pub struct ImageFingerprint {
     pub colour: [u8; 48],
     /// (dHash, pHash) of Tₖ(base), k = 0..7.
     pub variants: [(u64, u64); 8],
+    /// 16×16 grey grid of the base (Lanczos3), row-major, oriented; all zero
+    /// if not decodable.
+    pub detail: Detail,
 }
 
 /// The lower-cased extension of `path`, or "".
@@ -169,10 +176,17 @@ fn compute(src: Source<'_>, ext: &str, content_hash: [u8; 32], mode: JpegMode) -
         };
         let px = d.pixels.transformed(k);
         let (base, colour) = hash::features(&px)?;
-        Some((w, h, d.format, colour, hash::variants(&base)))
+        Some((
+            w,
+            h,
+            d.format,
+            colour,
+            hash::variants(&base),
+            hash::detail_grid(&base),
+        ))
     });
     match decoded {
-        Some((width, height, format, colour, variants)) => ImageFingerprint {
+        Some((width, height, format, colour, variants, detail)) => ImageFingerprint {
             content_hash,
             decodable: true,
             width,
@@ -182,6 +196,7 @@ fn compute(src: Source<'_>, ext: &str, content_hash: [u8; 32], mode: JpegMode) -
             phash: variants[0].1,
             colour,
             variants,
+            detail,
         },
         None => ImageFingerprint {
             content_hash,
@@ -193,6 +208,7 @@ fn compute(src: Source<'_>, ext: &str, content_hash: [u8; 32], mode: JpegMode) -
             phash: 0,
             colour: [0; 48],
             variants: [(0, 0); 8],
+            detail: [0; DETAIL_N * DETAIL_N],
         },
     }
 }

@@ -62,6 +62,7 @@ function onKey(e) {
   else if (k === "ArrowRight") { e.preventDefault(); step(1); }
   else if (k === "ArrowLeft") { e.preventDefault(); step(-1); }
   else if ((k === " " || k === "Spacebar") && !e.target.closest("button")) { e.preventDefault(); cur.toggle(cur.id); }
+  else if ((k === "c" || k === "C") && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && cur.copy) { e.preventDefault(); cur.copy(cur.id); }
   else if ((k === "c" || k === "C") && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); cur.compare = !cur.compare; render(); }
   else if (k === "Tab") trapTab(e);
   e.stopPropagation();

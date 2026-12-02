@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "dupimg"
-version = "2.0.0"
+version = "2.4.0"
 dependencies = [
  "blake3",
  "fast_image_resize",
@@ -271,6 +271,7 @@ name = "img_probes"
 version = "0.0.0"
 dependencies = [
  "dupimg",
+ "fast_image_resize",
  "image",
  "rayon",
 ]

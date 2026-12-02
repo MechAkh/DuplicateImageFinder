@@ -1,6 +1,7 @@
 //! End-to-end tests of the backend: generated images → a real scan through
 //! dupimg → groups; delete and undo through the real Recycle Bin; the
-//! thumbnail path; the scan state rules of IPC.md.
+//! thumbnail path; the scan state rules of IPC.md; copy and cut through a
+//! recording fake clipboard (never the real one) and `sync_missing`.
 
 mod common;
 
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{GROUP_A, GROUP_B, make_set};
-use dupapp::backend::{Backend, ScanEvents};
+use dupapp::backend::{Backend, FileClipboard, ScanEvents};
 use dupapp::fingerprint::ImageFingerprinter;
 use dupapp::paths::AppPaths;
 use dupcore::{
@@ -242,6 +243,51 @@ fn scan_finds_the_two_groups_with_the_right_reference() {
     assert_eq!(b.cache_info().entries, 0);
 }
 
+/// The detail check end to end: a copy with an opaque block (40×40 px,
+/// 0.5 % of the area; the hashes match at 98.4 %) is grouped at 90 with the
+/// detail percent as its match, and not grouped at 95 or 100.
+#[test]
+fn a_copy_with_a_block_is_grouped_at_90_but_not_at_95() {
+    let tmp = tempfile::tempdir().unwrap();
+    let images = tmp.path().join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    let pic = common::picture(13, 640, 480);
+    pic.save_with_format(images.join("p1.png"), image::ImageFormat::Png)
+        .unwrap();
+    let mut blocked = pic.clone();
+    for y in 90..130 {
+        for x in 400..440 {
+            blocked.put_pixel(x, y, image::Rgb([250, 250, 250]));
+        }
+    }
+    blocked
+        .save_with_format(images.join("p2_block.png"), image::ImageFormat::Png)
+        .unwrap();
+    let b = Arc::new(Backend::new(AppPaths::in_dir(&tmp.path().join("appdata"))));
+
+    let run = |min_match: u32| {
+        let (ev, rx) = Events::new();
+        let mut req = request(&images);
+        req.min_match = min_match;
+        b.start_scan(req, ev).unwrap();
+        let f = rx.recv_timeout(WAIT).expect("scan-finished");
+        assert_eq!(f.status, ScanStatus::Completed, "{:?}", f.message);
+        b.results().unwrap()
+    };
+
+    let r90 = run(90);
+    assert_eq!(r90.groups.len(), 1);
+    let g = &r90.groups[0];
+    assert_eq!(g.members.len(), 2);
+    let m = g.members[1].match_pct;
+    println!("block copy at 90: match {m}");
+    assert!((90.0..95.0).contains(&m), "match {m}");
+
+    for mm in [95, 100] {
+        assert!(run(mm).groups.is_empty(), "grouped at {mm}");
+    }
+}
+
 #[test]
 fn delete_and_undo_through_the_recycle_bin() {
     let _bin = BIN.lock().unwrap_or_else(|p| p.into_inner());
@@ -332,6 +378,161 @@ fn delete_and_undo_through_the_recycle_bin() {
 }
 
 #[test]
+fn set_keep_rule_moves_best_to_the_keeper_of_the_rule() {
+    let fx = fixture();
+    let b = Arc::new(Backend::new(AppPaths::in_dir(&fx.appdata)));
+    // No result yet: nothing to show, the rule is still stored.
+    assert!(b.set_keep_rule(KeepRule::HighestResolution, None).is_none());
+    assert_eq!(scan(&b, &fx.images).status, ScanStatus::Completed);
+    let r = b.results().unwrap();
+    let id = ids(&r);
+    let group_a = |r: &ScanResult| {
+        r.groups
+            .iter()
+            .find(|g| g.members.iter().any(|m| m.file_id == id["a3_reencode.jpg"]))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(group_a(&r).members[0].file_id, id["a1_original.jpg"]);
+
+    // LowestResolution: the half-size copy becomes Best.
+    let low = b.set_keep_rule(KeepRule::LowestResolution, None).unwrap();
+    assert_eq!(b.keep_rule(), (KeepRule::LowestResolution, None));
+    let ga = group_a(&low);
+    assert_eq!(ga.members[0].file_id, id["a4_half.png"]);
+    assert!(ga.members[0].reference);
+    assert!(ga.members[1..].iter().all(|m| !m.reference));
+    assert_eq!(ga.members.len(), 4);
+    // get_results now uses the stored rule.
+    assert_eq!(
+        group_a(&b.results().unwrap()).members[0].file_id,
+        id["a4_half.png"]
+    );
+    // Auto-select agrees with the view: all but member 0.
+    let mut sel = b.auto_select(KeepRule::LowestResolution, None);
+    sel.sort();
+    let mut want: Vec<u32> = low
+        .groups
+        .iter()
+        .flat_map(|g| g.members[1..].iter().map(|m| m.file_id))
+        .collect();
+    want.sort();
+    assert_eq!(sel, want);
+
+    // auto_select stores the rule it was given; back to the first view.
+    b.auto_select(KeepRule::HighestResolution, None);
+    assert_eq!(b.keep_rule(), (KeepRule::HighestResolution, None));
+    let back = b.results().unwrap();
+    assert_eq!(back.groups, r.groups);
+
+    // A folder rule keeps its folder.
+    let folder = fx.images.to_string_lossy().into_owned();
+    b.set_keep_rule(KeepRule::PreferFolder, Some(&folder))
+        .unwrap();
+    assert_eq!(b.keep_rule(), (KeepRule::PreferFolder, Some(folder)));
+
+    // Exact copies: a1 and a2 are byte-identical; a2 is ticked under
+    // either rule (a1 is Best, or the keeper of the set by the path).
+    for rule in [KeepRule::HighestResolution, KeepRule::LowestResolution] {
+        assert_eq!(
+            b.select_exact(rule, None),
+            vec![id["a2_copy.jpg"]],
+            "{rule:?}"
+        );
+    }
+}
+
+#[test]
+fn delete_permanently_removes_the_file_without_an_undo_entry() {
+    let _bin = BIN.lock().unwrap_or_else(|p| p.into_inner());
+    let fx = fixture();
+    let query = search_image(&fx);
+    let b = Arc::new(Backend::new(AppPaths::in_dir(&fx.appdata)));
+    assert_eq!(scan(&b, &fx.images).status, ScanStatus::Completed);
+    let r = b.results().unwrap();
+    let id = ids(&r);
+    let path = |n: &str| fx.images.join(n);
+
+    // One Recycle Bin batch first: the permanent delete must not touch it.
+    let rep = b.delete_files(&[id["a3_reencode.jpg"]]).unwrap();
+    assert_eq!(rep.undo_depth, 1);
+    let recycled = b.undo_top_ids();
+
+    // b2 changed after the scan: refused. b1 is read-only: failed, kept.
+    let mut changed = std::fs::read(path("b2_copy.jpg")).unwrap();
+    changed.extend_from_slice(b"changed");
+    std::fs::write(path("b2_copy.jpg"), &changed).unwrap();
+    let original = std::fs::metadata(path("b1_original.png"))
+        .unwrap()
+        .permissions();
+    let mut perms = original.clone();
+    perms.set_readonly(true);
+    std::fs::set_permissions(path("b1_original.png"), perms).unwrap();
+
+    let rep = b
+        .delete_files_permanently(&[
+            id["a2_copy.jpg"],
+            id["b2_copy.jpg"],
+            id["b1_original.png"],
+            999_999,
+        ])
+        .unwrap();
+    // the test puts the attribute back; the backend never touches it
+    std::fs::set_permissions(path("b1_original.png"), original).unwrap();
+    assert_eq!(rep.deleted, vec![id["a2_copy.jpg"]], "{rep:?}");
+    assert_eq!(rep.refused.len(), 1, "{rep:?}");
+    assert_eq!(rep.refused[0].file_id, id["b2_copy.jpg"]);
+    assert_eq!(rep.refused[0].reason, "changed since the scan");
+    assert_eq!(rep.failed.len(), 2, "{rep:?}");
+    let b1 = rep
+        .failed
+        .iter()
+        .find(|f| f.file_id == id["b1_original.png"])
+        .unwrap();
+    assert!(!b1.message.is_empty());
+    assert!(rep.failed.iter().any(|f| f.file_id == 999_999));
+    assert!(!path("a2_copy.jpg").exists());
+    assert!(path("b1_original.png").is_file());
+    assert_eq!(std::fs::read(path("b2_copy.jpg")).unwrap(), changed);
+
+    // No undo entry: the depth and the top batch are unchanged.
+    assert_eq!(rep.undo_depth, 1);
+    assert_eq!(b.undo_top_ids(), recycled);
+    let r2 = b.results().unwrap();
+    assert_eq!(r2.undo_depth, 1);
+    assert!(r2.files.iter().all(|f| f.id != id["a2_copy.jpg"]));
+    assert!(
+        r2.groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .all(|m| m.file_id != id["a2_copy.jpg"])
+    );
+
+    // Undo brings back the recycled file only.
+    let un = b.undo_delete().unwrap();
+    assert_eq!(un.restored, vec![id["a3_reencode.jpg"]], "{un:?}");
+    assert!(path("a3_reencode.jpg").is_file());
+    assert!(!path("a2_copy.jpg").exists());
+    assert!(b.undo_delete().is_err());
+
+    // Find by image: the search image is refused and kept.
+    let f = scan_by_image(&b, &fx.images, &query);
+    assert_eq!(f.status, ScanStatus::Completed, "{:?}", f.message);
+    let rq = b.results().unwrap();
+    let qid = rq.query_file_id.unwrap();
+    let rep = b.delete_files_permanently(&[qid]).unwrap();
+    assert!(rep.deleted.is_empty(), "{rep:?}");
+    assert_eq!(rep.refused.len(), 1);
+    assert_eq!(rep.refused[0].reason, "the search image is kept");
+    assert!(query.is_file());
+    // select_exact never returns the search image.
+    assert!(
+        !b.select_exact(KeepRule::HighestResolution, None)
+            .contains(&qid)
+    );
+}
+
+#[test]
 fn cancelled_and_failed_scans_keep_the_previous_result() {
     let _bin = BIN.lock().unwrap_or_else(|p| p.into_inner());
     let fx = fixture();
@@ -360,6 +561,10 @@ fn cancelled_and_failed_scans_keep_the_previous_result() {
     let (ev2, _rx2) = Events::new();
     assert!(b.start_scan(req.clone(), ev2).is_err());
     assert!(b.delete_files(&[id["a1_original.jpg"]]).is_err());
+    assert!(
+        b.delete_files_permanently(&[id["a1_original.jpg"]])
+            .is_err()
+    );
     assert!(b.undo_delete().is_err());
     assert!(b.clear_cache().is_err());
     b.cancel_scan();
@@ -635,4 +840,225 @@ fn drop_image_resolution_and_picked_previews() {
             .status,
         404
     );
+}
+
+/// Records each `put_files` call instead of touching the real clipboard.
+#[derive(Default)]
+struct FakeClipboard {
+    calls: Mutex<Vec<(Vec<PathBuf>, bool)>>,
+}
+
+impl FakeClipboard {
+    fn calls(&self) -> Vec<(Vec<PathBuf>, bool)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl FileClipboard for FakeClipboard {
+    fn put_files(&self, paths: &[PathBuf], cut: bool) -> Result<(), String> {
+        self.calls.lock().unwrap().push((paths.to_vec(), cut));
+        Ok(())
+    }
+}
+
+fn backend_with_fake(fx: &Fixture) -> (Arc<Backend>, Arc<FakeClipboard>) {
+    let clip = Arc::new(FakeClipboard::default());
+    let b = Backend::new(AppPaths::in_dir(&fx.appdata)).with_clipboard(clip.clone());
+    (Arc::new(b), clip)
+}
+
+/// The file names of the paths of one fake call.
+fn names_of(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn copy_files_puts_present_files_through_the_clipboard_seam() {
+    let fx = fixture();
+    let (b, clip) = backend_with_fake(&fx);
+
+    // No result yet: nothing to copy, the clipboard is not called.
+    assert_eq!(b.copy_files(&[1], false).unwrap_err(), "No file to copy.");
+    assert!(clip.calls().is_empty());
+
+    assert_eq!(scan(&b, &fx.images).status, ScanStatus::Completed);
+    let id = ids(&b.results().unwrap());
+    let (a2, a3, b2) = (id["a2_copy.jpg"], id["a3_reencode.jpg"], id["b2_copy.jpg"]);
+
+    // Two files, order kept, a repeat counted once; `cut` passed through.
+    let rep = b.copy_files(&[a3, a2, a3], false).unwrap();
+    assert_eq!(rep.copied, vec![a3, a2]);
+    assert!(rep.skipped.is_empty());
+    assert!(!rep.cut);
+    let rep = b.copy_files(&[a2, a3], true).unwrap();
+    assert_eq!((rep.copied.clone(), rep.cut), (vec![a2, a3], true));
+    let calls = clip.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(names_of(&calls[0].0), ["a3_reencode.jpg", "a2_copy.jpg"]);
+    assert!(!calls[0].1);
+    assert_eq!(names_of(&calls[1].0), ["a2_copy.jpg", "a3_reencode.jpg"]);
+    assert!(calls[1].1);
+    assert!(calls[1].0.iter().all(|p| p.is_file()));
+
+    // An unknown id and a file removed from disk are skipped "not found".
+    std::fs::remove_file(fx.images.join("b2_copy.jpg")).unwrap();
+    let rep = b.copy_files(&[999_999, b2, a2], false).unwrap();
+    assert_eq!(rep.copied, vec![a2]);
+    let skipped: Vec<(u32, &str)> = rep
+        .skipped
+        .iter()
+        .map(|s| (s.file_id, s.reason.as_str()))
+        .collect();
+    assert_eq!(skipped, vec![(999_999, "not found"), (b2, "not found")]);
+
+    // Nothing left: an error, and the clipboard is not called.
+    let before = clip.calls().len();
+    assert_eq!(
+        b.copy_files(&[b2, 999_999], false).unwrap_err(),
+        "No file to copy."
+    );
+    assert_eq!(b.copy_files(&[b2], true).unwrap_err(), "No file to cut.");
+    assert_eq!(b.copy_files(&[], true).unwrap_err(), "No file to cut.");
+    assert_eq!(clip.calls().len(), before);
+}
+
+#[test]
+fn copy_and_cut_with_the_search_image() {
+    let fx = fixture();
+    let query = search_image(&fx);
+    let (b, clip) = backend_with_fake(&fx);
+    let f = scan_by_image(&b, &fx.images, &query);
+    assert_eq!(f.status, ScanStatus::Completed, "{:?}", f.message);
+    let r = b.results().unwrap();
+    let qid = r.query_file_id.expect("a match");
+    let a2 = ids(&r)["a2_copy.jpg"];
+
+    // Cut skips the search image.
+    let rep = b.copy_files(&[qid, a2], true).unwrap();
+    assert_eq!(rep.copied, vec![a2]);
+    assert_eq!(rep.skipped.len(), 1);
+    assert_eq!(rep.skipped[0].file_id, qid);
+    assert_eq!(rep.skipped[0].reason, "the search image is kept");
+    // Copy takes it.
+    let rep = b.copy_files(&[qid], false).unwrap();
+    assert_eq!(rep.copied, vec![qid]);
+    assert!(rep.skipped.is_empty());
+    let calls = clip.calls();
+    assert_eq!(names_of(&calls[0].0), ["a2_copy.jpg"]);
+    assert_eq!(names_of(&calls[1].0), ["search.jpg"]);
+    // Cut of the search image alone: nothing left.
+    assert_eq!(b.copy_files(&[qid], true).unwrap_err(), "No file to cut.");
+    assert_eq!(clip.calls().len(), 2);
+    assert!(query.is_file());
+
+    // The search image moved away is missing like any other file.
+    let moved = fx.images.parent().unwrap().join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::rename(&query, moved.join("search.jpg")).unwrap();
+    assert_eq!(b.sync_missing().unwrap(), vec![qid]);
+    let r2 = b.results().unwrap();
+    assert!(r2.files.iter().all(|f| f.id != qid));
+    assert_eq!(r2.query_file_id, None);
+    assert!(
+        !b.auto_select(KeepRule::HighestResolution, None)
+            .contains(&qid)
+    );
+}
+
+#[test]
+fn sync_missing_drops_moved_files() {
+    let fx = fixture();
+    let (b, _clip) = backend_with_fake(&fx);
+    assert_eq!(b.sync_missing().unwrap(), Vec::<u32>::new());
+
+    assert_eq!(scan(&b, &fx.images).status, ScanStatus::Completed);
+    let r = b.results().unwrap();
+    let id = ids(&r);
+    assert_eq!(r.groups.len(), 2);
+    assert_eq!(b.sync_missing().unwrap(), Vec::<u32>::new());
+
+    // A paste moves b2 (group B has 2 members) and a4 (group A has 4).
+    let elsewhere = fx.images.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    for n in ["b2_copy.jpg", "a4_half.png"] {
+        std::fs::rename(fx.images.join(n), elsewhere.join(n)).unwrap();
+    }
+    let mut want = vec![id["b2_copy.jpg"], id["a4_half.png"]];
+    want.sort();
+    assert_eq!(b.sync_missing().unwrap(), want);
+    let r2 = b.results().unwrap();
+    assert_eq!(
+        r2.undo_depth, 0,
+        "missing files are not in the undo history"
+    );
+    let present: Vec<u32> = r2.files.iter().map(|f| f.id).collect();
+    assert!(want.iter().all(|m| !present.contains(m)));
+    // Group B is gone (1 member left); group A stays with 3.
+    assert_eq!(groups(&r2).len(), 1);
+    assert_eq!(r2.groups[0].members.len(), 3);
+    assert!(
+        b.auto_select(KeepRule::HighestResolution, None)
+            .iter()
+            .all(|s| !want.contains(s))
+    );
+    // A second call finds nothing new.
+    assert_eq!(b.sync_missing().unwrap(), Vec::<u32>::new());
+
+    // Missing ids: not copied, and delete_files fails them cleanly without
+    // passing them to the shell, even with a file back at the path.
+    std::fs::rename(elsewhere.join("b2_copy.jpg"), fx.images.join("b2_copy.jpg")).unwrap();
+    assert_eq!(
+        b.copy_files(&[id["b2_copy.jpg"]], false).unwrap_err(),
+        "No file to copy."
+    );
+    let rep = b
+        .delete_files(&[id["b2_copy.jpg"], id["a4_half.png"]])
+        .unwrap();
+    assert!(rep.deleted.is_empty(), "{rep:?}");
+    assert_eq!(rep.failed.len(), 2, "{rep:?}");
+    assert_eq!(rep.undo_depth, 0);
+    assert!(fx.images.join("b2_copy.jpg").is_file());
+
+    // A completed scan clears the missing set.
+    std::fs::rename(elsewhere.join("a4_half.png"), fx.images.join("a4_half.png")).unwrap();
+    assert_eq!(scan(&b, &fx.images).status, ScanStatus::Completed);
+    let r3 = b.results().unwrap();
+    assert_eq!(r3.groups.len(), 2);
+    assert_eq!(r3.files.len(), 6);
+}
+
+#[test]
+fn undo_does_not_touch_the_missing_set() {
+    let _bin = BIN.lock().unwrap_or_else(|p| p.into_inner());
+    let fx = fixture();
+    let (b, _clip) = backend_with_fake(&fx);
+    assert_eq!(scan(&b, &fx.images).status, ScanStatus::Completed);
+    let id = ids(&b.results().unwrap());
+    let (a2, a3) = (id["a2_copy.jpg"], id["a3_reencode.jpg"]);
+
+    // a3 is moved away (missing); a2 is deleted, then restored.
+    let elsewhere = fx.images.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::rename(
+        fx.images.join("a3_reencode.jpg"),
+        elsewhere.join("a3_reencode.jpg"),
+    )
+    .unwrap();
+    assert_eq!(b.sync_missing().unwrap(), vec![a3]);
+    let rep = b.delete_files(&[a2]).unwrap();
+    assert_eq!(rep.deleted, vec![a2], "{rep:?}");
+    let recycled = b.undo_top_ids();
+    // While a2 is deleted, sync_missing leaves it to the deleted set.
+    assert_eq!(b.sync_missing().unwrap(), Vec::<u32>::new());
+    let un = b.undo_delete().unwrap();
+    assert_eq!(un.restored, vec![a2], "{un:?}");
+    let bin = dupshell::recycle_bin_ids().unwrap();
+    assert!(recycled.iter().all(|r| !bin.contains(r)));
+
+    let present: Vec<u32> = b.results().unwrap().files.iter().map(|f| f.id).collect();
+    assert!(present.contains(&a2));
+    assert!(!present.contains(&a3));
 }

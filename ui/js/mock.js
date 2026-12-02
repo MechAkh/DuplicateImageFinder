@@ -13,6 +13,8 @@
 //   cmderr    pick_folders, pick_image and clear_cache reject, to show error toasts
 //   query     start in "Find by image" mode with a picked search image and a
 //             finished by-image result loaded (with none: no match)
+//   moved     the files of the last Cut count as pasted elsewhere: the next
+//             sync_missing (window focus) returns them, once
 //
 // Find by image: "Choose image" cycles through three fake images: a JPEG,
 // a HEIC with no preview (its scan finds byte-identical copies only and
@@ -313,14 +315,24 @@ export function createMockBackend(params) {
   let memberById = new Map();
   const deleted = new Set();
   const undoStack = [];
+  let lastCut = []; // ids of the last copy_files with cut, for the "moved" switch
   let pickCount = 0;
 
   const emit = (name, payload) => { for (const cb of listeners[name]) cb(payload); };
+  // the current Keep rule of the result (set_keep_rule, auto_select); starts as the saved default
+  let keepRule = settings.keepRule || "highestResolution";
+  let keepFolder = null;
   const setResult = (res) => {
     result = res;
     fileById = new Map(res.files.map((f) => [f.id, f]));
     memberById = new Map();
-    for (const g of res.groups) for (const m of g.members) memberById.set(m.fileId, m);
+    for (const g of res.groups) {
+      for (const m of g.members) {
+        memberById.set(m.fileId, m);
+        // a fake content hash: the exact members share the one of the stored reference
+        fileById.get(m.fileId)._hash = m.exact ? `g${g.id}` : `f${m.fileId}`;
+      }
+    }
   };
 
   // search images handed out by pick_image / resolve_drop_image: token -> imageInfo
@@ -387,10 +399,61 @@ export function createMockBackend(params) {
     setResult(res);
     deleted.clear();
     undoStack.length = 0;
+    lastCut = [];
     return { scanId: id, status: "completed", message: null, summary: res.summary };
   }
 
   function presentMembers(g) { return g.members.filter((m) => !deleted.has(m.fileId)); }
+
+  // The keeper of some members by a rule: ties go to the rank (resolution desc,
+  // size desc, path asc), never to the member order; preferFolder with no member
+  // in the folder falls back to the rank (IPC.md "Keep rule and Best").
+  const RULE_KEY = {
+    highestResolution: (f) => -(f.width * f.height), lowestResolution: (f) => f.width * f.height,
+    largestFile: (f) => -f.size, smallestFile: (f) => f.size, newest: (f) => -f.modified, oldest: (f) => f.modified,
+  };
+  const rankCmp = (a, b) => b.width * b.height - a.width * a.height || b.size - a.size ||
+    (a.path.toLowerCase() < b.path.toLowerCase() ? -1 : a.path.toLowerCase() > b.path.toLowerCase() ? 1 : 0);
+  function keeperOf(members, rule, folder) {
+    let pool = members;
+    if (rule === "preferFolder") {
+      const b = (folder || "").toLowerCase().replace(/\\+$/, "") + "\\";
+      const inside = members.filter((m) => folder && fileById.get(m.fileId).path.toLowerCase().startsWith(b));
+      if (inside.length) pool = inside;
+    }
+    const key = RULE_KEY[rule] || (() => 0);
+    const cmp = (x, y) => {
+      const fx = fileById.get(x.fileId), fy = fileById.get(y.fileId);
+      return key(fx) - key(fy) || rankCmp(fx, fy);
+    };
+    return pool.reduce((best, m) => (cmp(m, best) < 0 ? m : best));
+  }
+  const INVERSE = { rot90: "rot270", rot270: "rot90" };
+  // One group of the view under the current rule: the keeper first, the rest
+  // measured against it again (here: an estimate from the stored values).
+  function viewGroup(g) {
+    const pm = presentMembers(g);
+    const k = result.queryImage ? pm[0] : keeperOf(pm, keepRule, keepFolder);
+    let members;
+    if (k === pm[0] && k.reference) members = pm;
+    else {
+      const kf = fileById.get(k.fileId);
+      const rest = pm.filter((m) => m !== k).map((m) => {
+        const exact = fileById.get(m.fileId)._hash === kf._hash;
+        const match = exact ? 100 : m.reference ? k.match : Math.round(Math.min(m.match, k.match) * 10) / 10;
+        const transform = m.reference ? (INVERSE[k.transform] || k.transform) : m.transform;
+        return { fileId: m.fileId, reference: false, match, exact, transform };
+      });
+      rest.sort((a, b) => b.match - a.match || rankCmp(fileById.get(a.fileId), fileById.get(b.fileId)));
+      members = [{ fileId: k.fileId, reference: true, match: 100, exact: true, transform: "none" }, ...rest];
+    }
+    const sizes = members.map((m) => fileById.get(m.fileId).size);
+    return { id: g.id, members, minMatch: Math.min(...members.map((m) => m.match)),
+      allExact: members.every((m) => m.exact), reclaimable: sizes.reduce((a, b) => a + b, 0) - sizes[0] };
+  }
+  function viewGroups() {
+    return result.groups.filter((g) => presentMembers(g).length >= 2).map(viewGroup);
+  }
 
   const cmds = {
     get_settings: () => ({ ...settings }),
@@ -439,40 +502,42 @@ export function createMockBackend(params) {
     cancel_scan: () => { if (running) running.cancel = true; return null; },
     get_results: () => {
       if (!result) return null;
-      const groups = [];
-      for (const g of result.groups) {
-        if (presentMembers(g).length >= 2) groups.push(g);
-      }
+      const groups = viewGroups(); // Best = the copy the current Keep rule keeps
       let files = result.files.filter((f) => !deleted.has(f.id));
       let queryFileId = result.queryFileId;
       if (result.queryImage && !groups.length) { files = []; queryFileId = null; } // every match deleted
-      return { ...result, files, groups, queryFileId, undoDepth: undoStack.length };
+      const summary = { ...result.summary, reclaimable: groups.reduce((a, g) => a + g.reclaimable, 0) };
+      return { ...result, files, groups, summary, queryFileId, undoDepth: undoStack.length };
+    },
+    set_keep_rule: ({ rule, folder }) => {
+      keepRule = rule; keepFolder = folder ?? null;
+      return cmds.get_results();
     },
     auto_select: ({ rule, folder }) => {
+      keepRule = rule; keepFolder = folder ?? null; // stored, so the view and the ticks agree
       if (!result) return [];
-      // find by image: every present match, never the search image, whatever the rule
-      if (result.queryImage) {
-        return result.groups.flatMap((g) => presentMembers(g)).filter((m) => m.fileId !== result.queryFileId).map((m) => m.fileId);
-      }
+      // every present member but member 0 of the view; find by image: never the search image
+      return viewGroups().flatMap((g) => g.members.slice(1)).map((m) => m.fileId)
+        .filter((id) => !(result.queryImage && id === result.queryFileId));
+    },
+    select_exact: ({ rule, folder }) => {
+      if (!result) return [];
       const out = [];
-      const key = {
-        highestResolution: (f) => -(f.width * f.height), lowestResolution: (f) => f.width * f.height,
-        largestFile: (f) => -f.size, smallestFile: (f) => f.size, newest: (f) => -f.modified, oldest: (f) => f.modified,
-      }[rule];
-      const inFolder = (f) => {
-        const a = f.path.toLowerCase(), b = (folder || "").toLowerCase().replace(/\\+$/, "") + "\\";
-        return a.startsWith(b);
-      };
       for (const g of result.groups) {
         const pm = presentMembers(g);
         if (pm.length < 2) continue;
-        let keep = pm[0];
-        if (rule === "preferFolder") {
-          keep = pm.find((m) => inFolder(fileById.get(m.fileId))) || pm[0];
-        } else if (key) {
-          for (const m of pm) if (key(fileById.get(m.fileId)) < key(fileById.get(keep.fileId))) keep = m;
+        const ref = result.queryImage ? pm.find((m) => m.fileId === result.queryFileId) : keeperOf(pm, rule, folder);
+        const sets = new Map();
+        for (const m of pm) {
+          const h = fileById.get(m.fileId)._hash;
+          if (!sets.has(h)) sets.set(h, []);
+          sets.get(h).push(m);
         }
-        for (const m of pm) if (m !== keep) out.push(m.fileId);
+        for (const set of sets.values()) {
+          if (set.length < 2) continue;
+          const keep = ref && set.includes(ref) ? ref : keeperOf(set, rule, folder);
+          for (const m of set) if (m !== keep && m.fileId !== result.queryFileId) out.push(m.fileId);
+        }
       }
       return out;
     },
@@ -499,6 +564,22 @@ export function createMockBackend(params) {
       rep.undoDepth = undoStack.length;
       return rep;
     },
+    delete_files_permanently: ({ fileIds }) => {
+      if (running) throw "Files cannot be deleted while a scan runs.";
+      // no Recycle Bin, no undo batch; the undo history stays as it is
+      const rep = { deleted: [], refused: [], failed: [], undoDepth: 0 };
+      for (const id of fileIds) {
+        const f = fileById.get(id);
+        if (result?.queryImage && id === result.queryFileId) { rep.refused.push({ fileId: id, reason: "the search image is kept" }); continue; }
+        if (!f || deleted.has(id)) { rep.failed.push({ fileId: id, message: "unknown file" }); continue; }
+        if (id % 211 === 7) { rep.failed.push({ fileId: id, message: "The process cannot access the file because it is being used by another process. (os error 32)" }); continue; }
+        if (id % 307 === 11) { rep.failed.push({ fileId: id, message: "Access is denied. (os error 5)" }); continue; } // read-only
+        rep.deleted.push(id);
+      }
+      for (const id of rep.deleted) deleted.add(id);
+      rep.undoDepth = undoStack.length;
+      return rep;
+    },
     undo_delete: () => {
       if (running) throw "Undo is not available while a scan runs.";
       const batch = undoStack.pop();
@@ -509,13 +590,33 @@ export function createMockBackend(params) {
     open_file: ({ fileId }) => { window.dispatchEvent(new CustomEvent("mock-action", { detail: { cmd: "open_file", id: fileId } })); return null; },
     reveal_file: ({ fileId }) => { window.dispatchEvent(new CustomEvent("mock-action", { detail: { cmd: "reveal_file", id: fileId } })); return null; },
     copy_text: async ({ text }) => { try { await navigator.clipboard.writeText(text); } catch { /* not allowed */ } return null; },
+    copy_files: ({ fileIds, cut }) => {
+      const rep = { copied: [], skipped: [], cut: !!cut };
+      for (const id of fileIds) {
+        if (!fileById.has(id) || deleted.has(id)) rep.skipped.push({ fileId: id, reason: "not found" });
+        else if (cut && result?.queryImage && id === result.queryFileId) rep.skipped.push({ fileId: id, reason: "the search image is kept" });
+        else rep.copied.push(id);
+      }
+      if (!rep.copied.length) throw "None of these files is there any more, so the clipboard was not changed.";
+      if (cut) lastCut = rep.copied.slice();
+      return rep;
+    },
+    sync_missing: () => {
+      if (running) throw "The files cannot be checked while a scan runs.";
+      if (!result || !flags.has("moved")) return [];
+      // ?mock=...,moved: the files of the last cut were pasted elsewhere (once)
+      const gone = lastCut.filter((id) => !deleted.has(id));
+      lastCut = [];
+      for (const id of gone) deleted.add(id); // left out of get_results, not in the undo history
+      return gone;
+    },
     cache_info: () => ({ entries: 48213, bytes: 31_457_280, path: "C:\\Users\\Sam\\AppData\\Local\\DuplicateImageFinder\\cache.sqlite" }),
     clear_cache: () => {
       if (flags.has("cmderr")) throw "The cache file is locked by another program.";
       if (running) throw "The cache cannot be cleared while a scan runs.";
       return null;
     },
-    app_info: () => ({ version: "2.2.0 (mock)", cachePath: "C:\\Users\\Sam\\AppData\\Local\\DuplicateImageFinder\\cache.sqlite",
+    app_info: () => ({ version: "2.4.0 (mock)", cachePath: "C:\\Users\\Sam\\AppData\\Local\\DuplicateImageFinder\\cache.sqlite",
       settingsPath: "C:\\Users\\Sam\\AppData\\Roaming\\DuplicateImageFinder\\settings.json" }),
   };
 

@@ -1,7 +1,7 @@
 //! The app state and the IPC commands (docs/IPC.md), without Tauri types.
 //!
-//! Locking: one `Mutex<State>` for the scan, the result, the deleted set
-//! and the undo stack, and one `Mutex<Settings>`. Neither is held across a
+//! Locking: one `Mutex<State>` for the scan, the result, the deleted and
+//! missing sets and the undo stack, and one `Mutex<Settings>`. Neither is held across a
 //! scan, a recycle, a restore or a thumbnail render: each command takes
 //! what it needs under the lock, works without it, and stores its result
 //! under the lock again.
@@ -99,6 +99,44 @@ pub struct RestoreReport {
     pub failed: Vec<RestoreFailure>,
     /// Batches that Undo can still restore.
     pub undo_depth: u32,
+}
+
+/// A file `copy_files` left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Skipped {
+    /// The file.
+    pub file_id: u32,
+    /// Why: "not found", or "the search image is kept" (cut only).
+    pub reason: String,
+}
+
+/// The `copy_files` result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardReport {
+    /// File ids now on the clipboard, in the order asked.
+    pub copied: Vec<u32>,
+    /// Files left out.
+    pub skipped: Vec<Skipped>,
+    /// As asked.
+    pub cut: bool,
+}
+
+/// Where `copy_files` puts the files: the Windows clipboard in the app
+/// ([`ShellClipboard`]), a recording fake in the tests.
+pub trait FileClipboard: Send + Sync {
+    /// Puts `paths` on the clipboard, for copy or (`cut`) move on Paste.
+    fn put_files(&self, paths: &[PathBuf], cut: bool) -> Result<(), String>;
+}
+
+/// The real clipboard, through `dupshell::put_files`.
+pub struct ShellClipboard;
+
+impl FileClipboard for ShellClipboard {
+    fn put_files(&self, paths: &[PathBuf], cut: bool) -> Result<(), String> {
+        dupshell::put_files(paths, cut)
+    }
 }
 
 /// The `app_info` result.
@@ -249,9 +287,19 @@ struct State {
     scan: Option<RunningScan>,
     current: Option<Current>,
     deleted: HashSet<u32>,
+    /// Files of the result that `sync_missing` found gone from disk (moved
+    /// by a paste, or removed outside the app). Left out like deleted
+    /// files, but not in the undo history.
+    missing: HashSet<u32>,
     undo: Vec<Vec<(u32, RecycledItem)>>,
     /// A delete or an undo is running.
     shell_busy: bool,
+    /// The current keep rule of the result view (`set_keep_rule`,
+    /// `auto_select`): the reference of each group is the file it keeps.
+    /// Starts as the stored default; kept across scans.
+    keep_rule: KeepRule,
+    /// The folder of `preferFolder`.
+    keep_folder: Option<String>,
 }
 
 /// The app backend: every IPC command as a plain method.
@@ -268,6 +316,25 @@ pub struct Backend {
     /// Thumbnails of the picked images, keyed by the token's low 32 bits
     /// (tokens of one launch are consecutive, so these are unique).
     picked_thumbs: Arc<ThumbCache>,
+    /// Where `copy_files` puts the files.
+    clipboard: Arc<dyn FileClipboard>,
+}
+
+/// The result and what its view needs ([`Backend::snapshot`]).
+struct Snapshot {
+    result: Arc<ScanResult>,
+    /// Deleted or missing ids.
+    gone: HashSet<u32>,
+    undo_depth: usize,
+    rule: KeepRule,
+    folder: Option<String>,
+}
+
+impl State {
+    /// The ids left out of the present view: deleted or missing.
+    fn gone(&self) -> HashSet<u32> {
+        self.deleted.union(&self.missing).copied().collect()
+    }
 }
 
 const SCAN_RUNNING: &str = "A scan is running. Wait until it has finished.";
@@ -305,6 +372,94 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Removes one file from the disk, no Recycle Bin. A read-only file is
+/// refused with the OS "access denied" error that `DeleteFileW` gives:
+/// `std::fs::remove_file` on Windows deletes a read-only file too (it
+/// ignores the attribute), and the attributes must not be overridden.
+/// Long paths: std adds the `\\?\` prefix itself when a path needs it.
+fn remove_permanently(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.permissions().readonly() {
+        return Err(std::io::Error::from_raw_os_error(5)); // ERROR_ACCESS_DENIED
+    }
+    std::fs::remove_file(path)
+}
+
+/// What the checks of a delete (Recycle Bin or permanent) need, taken
+/// under the lock.
+struct DeleteTargets {
+    files: Arc<HashMap<u32, FileMeta>>,
+    deleted: HashSet<u32>,
+    query_id: Option<u32>,
+    missing: HashSet<u32>,
+}
+
+impl DeleteTargets {
+    /// The checks shared by `delete_files` and `delete_files_permanently`:
+    /// the search image is refused, unknown and missing files fail, deleted
+    /// ones are skipped, a file whose size or modified time changed since
+    /// the scan is refused. Returns the report so far and the files to
+    /// delete, in the order asked (repeated ids count once).
+    fn check(&self, file_ids: &[u32]) -> (DeleteReport, Vec<(u32, PathBuf)>) {
+        let mut report = DeleteReport::default();
+        let mut seen = HashSet::new();
+        let mut todo: Vec<(u32, PathBuf)> = Vec::new();
+        for &id in file_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            if Some(id) == self.query_id {
+                // Find by image: the search image is never deleted.
+                report.refused.push(Refused {
+                    file_id: id,
+                    reason: "the search image is kept".into(),
+                });
+                continue;
+            }
+            let Some(meta) = self.files.get(&id) else {
+                report.failed.push(DeleteFailure {
+                    file_id: id,
+                    message: "unknown file".into(),
+                });
+                continue;
+            };
+            if self.deleted.contains(&id) {
+                continue;
+            }
+            if self.missing.contains(&id) {
+                // Gone since the scan (sync_missing); never deleted, even
+                // if a file is back at that path now.
+                report.failed.push(DeleteFailure {
+                    file_id: id,
+                    message: "not found: moved or deleted since the scan".into(),
+                });
+                continue;
+            }
+            match std::fs::metadata(&meta.path) {
+                Ok(md)
+                    if md.is_file()
+                        && md.len() == meta.size
+                        && modified_ms(&md) == meta.modified =>
+                {
+                    todo.push((id, meta.path.clone()));
+                }
+                Ok(_) => report.refused.push(Refused {
+                    file_id: id,
+                    reason: "changed since the scan".into(),
+                }),
+                Err(e) => report.failed.push(DeleteFailure {
+                    file_id: id,
+                    message: if e.kind() == std::io::ErrorKind::NotFound {
+                        "not found: moved or deleted since the scan".into()
+                    } else {
+                        e.to_string()
+                    },
+                }),
+            }
+        }
+        (report, todo)
+    }
+}
+
 /// Clears `shell_busy` when a delete or an undo ends, also on a panic.
 struct ShellBusy<'a>(&'a Backend);
 
@@ -336,17 +491,28 @@ impl Backend {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1)
             .max(1);
+        let state = State {
+            keep_rule: settings.keep_rule,
+            ..State::default()
+        };
         Backend {
             paths,
             settings: Mutex::new(settings),
             cache,
             fingerprinter,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(state),
             next_scan_id: AtomicU64::new(first_id),
             thumb_budget: dupimg::DEFAULT_THUMB_BUDGET,
             picked: Mutex::new(Vec::new()),
             picked_thumbs: Arc::new(ThumbCache::new(PICKED_THUMB_BUDGET)),
+            clipboard: Arc::new(ShellClipboard),
         }
+    }
+
+    /// This backend with another clipboard for `copy_files` (tests).
+    pub fn with_clipboard(mut self, clipboard: Arc<dyn FileClipboard>) -> Backend {
+        self.clipboard = clipboard;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -549,6 +715,7 @@ impl Backend {
             match fresh {
                 Some(c) => {
                     st.deleted.clear();
+                    st.missing.clear();
                     st.undo.clear();
                     st.current.replace(c)
                 }
@@ -572,29 +739,170 @@ impl Backend {
 
     // ---- results -----------------------------------------------------
 
-    fn snapshot(&self) -> Option<(Arc<ScanResult>, HashSet<u32>, usize)> {
+    /// The result and what its view needs, taken under the lock.
+    fn snapshot(&self) -> Option<Snapshot> {
         let st = self.lock();
-        st.current
-            .as_ref()
-            .map(|c| (Arc::clone(&c.result), st.deleted.clone(), st.undo.len()))
+        st.current.as_ref().map(|c| Snapshot {
+            result: Arc::clone(&c.result),
+            gone: st.gone(),
+            undo_depth: st.undo.len(),
+            rule: st.keep_rule,
+            folder: st.keep_folder.clone(),
+        })
+    }
+
+    /// The current keep rule and its folder (tests).
+    pub fn keep_rule(&self) -> (KeepRule, Option<String>) {
+        let st = self.lock();
+        (st.keep_rule, st.keep_folder.clone())
+    }
+
+    fn store_keep_rule(&self, rule: KeepRule, folder: Option<&str>) {
+        let mut st = self.lock();
+        st.keep_rule = rule;
+        st.keep_folder = folder.map(str::to_string);
     }
 
     /// `get_results`: the present view of the last completed scan, with
-    /// `undoDepth`; `None` before the first completed scan.
+    /// `undoDepth`; `None` before the first completed scan. Deleted and
+    /// missing files are left out. The reference of each group is the file
+    /// that the current keep rule keeps.
     pub fn results(&self) -> Option<ScanResult> {
-        let (result, deleted, depth) = self.snapshot()?;
-        let mut view = dupcore::present_view(&result, &deleted);
-        view.undo_depth = depth as u32;
+        let s = self.snapshot()?;
+        let mut view = dupcore::present_view(&s.result, &s.gone, s.rule, s.folder.as_deref());
+        view.undo_depth = s.undo_depth as u32;
         Some(view)
     }
 
-    /// `auto_select` over the present view.
+    /// `set_keep_rule`: stores the current keep rule (and the folder of
+    /// `preferFolder`) and returns the results under it, as `get_results`.
+    pub fn set_keep_rule(&self, rule: KeepRule, folder: Option<&str>) -> Option<ScanResult> {
+        self.store_keep_rule(rule, folder);
+        self.results()
+    }
+
+    /// `auto_select` over the present view (never a deleted or missing
+    /// file). Also stores `rule` as the current keep rule, so the view's
+    /// references and the ticks agree.
     pub fn auto_select(&self, rule: KeepRule, folder: Option<&str>) -> Vec<u32> {
-        let Some((result, deleted, _)) = self.snapshot() else {
+        self.store_keep_rule(rule, folder);
+        let Some(s) = self.snapshot() else {
             return Vec::new();
         };
-        let view = dupcore::present_view(&result, &deleted);
-        dupcore::auto_select(&view, &deleted, rule, folder)
+        let view = dupcore::present_view(&s.result, &s.gone, rule, folder);
+        dupcore::auto_select(&view, &s.gone, rule, folder)
+    }
+
+    /// `select_exact`: per group, every byte-identical redundant copy (one
+    /// file of each identical set stays); never a deleted or missing file,
+    /// never the search image.
+    pub fn select_exact(&self, rule: KeepRule, folder: Option<&str>) -> Vec<u32> {
+        let Some(s) = self.snapshot() else {
+            return Vec::new();
+        };
+        dupcore::select_exact(&s.result, &s.gone, rule, folder)
+    }
+
+    // ---- copy and cut files ------------------------------------------
+
+    /// `copy_files`: puts the present files among `file_ids` on the
+    /// clipboard for Paste in Explorer (copy, or move when `cut`). An
+    /// unknown, deleted or missing id, or a file not on disk now, is skipped
+    /// ("not found"); with `cut`, so is the search image. Repeated ids count
+    /// once; the order is kept. With no file left: an error, and the
+    /// clipboard is not touched. Moves and deletes nothing itself.
+    pub fn copy_files(&self, file_ids: &[u32], cut: bool) -> Result<ClipboardReport, String> {
+        let (files, gone, query_id) = {
+            let st = self.lock();
+            let files = st
+                .current
+                .as_ref()
+                .map(|c| Arc::clone(&c.files))
+                .unwrap_or_default();
+            let query_id = st.current.as_ref().and_then(|c| c.result.query_file_id);
+            (files, st.gone(), query_id)
+        };
+        let mut report = ClipboardReport {
+            cut,
+            ..ClipboardReport::default()
+        };
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for &id in file_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let meta = files.get(&id).filter(|_| !gone.contains(&id));
+            let Some(meta) = meta.filter(|m| m.path.is_file()) else {
+                report.skipped.push(Skipped {
+                    file_id: id,
+                    reason: "not found".into(),
+                });
+                continue;
+            };
+            if cut && Some(id) == query_id {
+                report.skipped.push(Skipped {
+                    file_id: id,
+                    reason: "the search image is kept".into(),
+                });
+                continue;
+            }
+            report.copied.push(id);
+            paths.push(meta.path.clone());
+        }
+        if paths.is_empty() {
+            return Err(if cut {
+                "No file to cut.".into()
+            } else {
+                "No file to copy.".into()
+            });
+        }
+        self.clipboard.put_files(&paths, cut)?;
+        Ok(report)
+    }
+
+    /// `sync_missing`: checks every present file of the result on disk
+    /// (deleted and already missing ones left out) and returns the ids that
+    /// are gone, ascending. They are left out of the results from now on,
+    /// but they are not in the undo history. `[]` when there is no result.
+    /// Rejects while a scan, a delete or an undo runs.
+    pub fn sync_missing(&self) -> Result<Vec<u32>, String> {
+        let (scan_id, files, gone) = {
+            let st = self.lock();
+            if st.scan.is_some() {
+                return Err(SCAN_RUNNING.into());
+            }
+            if st.shell_busy {
+                return Err(SHELL_BUSY.into());
+            }
+            let Some(c) = st.current.as_ref() else {
+                return Ok(Vec::new());
+            };
+            (c.result.scan_id, Arc::clone(&c.files), st.gone())
+        };
+        let mut lost: Vec<u32> = files
+            .iter()
+            .filter(|(id, _)| !gone.contains(id))
+            .filter(|(_, m)| !m.path.is_file())
+            .map(|(id, _)| *id)
+            .collect();
+        lost.sort_unstable();
+
+        let mut st = self.lock();
+        // The disk was checked without the lock. A new result, or a delete
+        // or an undo that started meanwhile, makes the check stale: store
+        // nothing (the UI syncs again on the next focus).
+        let same = st
+            .current
+            .as_ref()
+            .is_some_and(|c| c.result.scan_id == scan_id);
+        if !same || st.scan.is_some() || st.shell_busy {
+            return Ok(Vec::new());
+        }
+        // A delete that ran in between put its files in the deleted set.
+        lost.retain(|id| !st.deleted.contains(id));
+        st.missing.extend(lost.iter().copied());
+        Ok(lost)
     }
 
     fn path_of(&self, file_id: u32) -> Result<PathBuf, String> {
@@ -657,75 +965,38 @@ impl Backend {
 
     // ---- delete and undo ---------------------------------------------
 
+    /// Claims the shell for a delete: rejects while a scan, a delete or an
+    /// undo runs, else sets `shell_busy` (the caller clears it with a
+    /// [`ShellBusy`] guard made at once) and returns what the checks need.
+    fn claim_for_delete(&self) -> Result<DeleteTargets, String> {
+        let mut st = self.lock();
+        if st.scan.is_some() {
+            return Err(SCAN_RUNNING.into());
+        }
+        if st.shell_busy {
+            return Err(SHELL_BUSY.into());
+        }
+        st.shell_busy = true;
+        let files = st
+            .current
+            .as_ref()
+            .map(|c| Arc::clone(&c.files))
+            .unwrap_or_default();
+        let query_id = st.current.as_ref().and_then(|c| c.result.query_file_id);
+        Ok(DeleteTargets {
+            files,
+            deleted: st.deleted.clone(),
+            query_id,
+            missing: st.missing.clone(),
+        })
+    }
+
     /// `delete_files`: Recycle Bin only, one undo batch. Blocks for about
     /// 8 ms per file; call it off the main thread.
     pub fn delete_files(&self, file_ids: &[u32]) -> Result<DeleteReport, String> {
-        let (files, deleted, query_id) = {
-            let mut st = self.lock();
-            if st.scan.is_some() {
-                return Err(SCAN_RUNNING.into());
-            }
-            if st.shell_busy {
-                return Err(SHELL_BUSY.into());
-            }
-            st.shell_busy = true;
-            let files = st
-                .current
-                .as_ref()
-                .map(|c| Arc::clone(&c.files))
-                .unwrap_or_default();
-            let query_id = st.current.as_ref().and_then(|c| c.result.query_file_id);
-            (files, st.deleted.clone(), query_id)
-        };
+        let targets = self.claim_for_delete()?;
         let _busy = ShellBusy(self);
-
-        let mut report = DeleteReport::default();
-        let mut seen = HashSet::new();
-        let mut todo: Vec<(u32, PathBuf)> = Vec::new();
-        for &id in file_ids {
-            if !seen.insert(id) {
-                continue;
-            }
-            if Some(id) == query_id {
-                // Find by image: the search image is never passed to the shell.
-                report.refused.push(Refused {
-                    file_id: id,
-                    reason: "the search image is kept".into(),
-                });
-                continue;
-            }
-            let Some(meta) = files.get(&id) else {
-                report.failed.push(DeleteFailure {
-                    file_id: id,
-                    message: "unknown file".into(),
-                });
-                continue;
-            };
-            if deleted.contains(&id) {
-                continue;
-            }
-            match std::fs::metadata(&meta.path) {
-                Ok(md)
-                    if md.is_file()
-                        && md.len() == meta.size
-                        && modified_ms(&md) == meta.modified =>
-                {
-                    todo.push((id, meta.path.clone()));
-                }
-                Ok(_) => report.refused.push(Refused {
-                    file_id: id,
-                    reason: "changed since the scan".into(),
-                }),
-                Err(e) => report.failed.push(DeleteFailure {
-                    file_id: id,
-                    message: if e.kind() == std::io::ErrorKind::NotFound {
-                        "not found: moved or deleted since the scan".into()
-                    } else {
-                        e.to_string()
-                    },
-                }),
-            }
-        }
+        let (mut report, todo) = targets.check(file_ids);
 
         let mut batch = Vec::new();
         if !todo.is_empty() {
@@ -758,6 +1029,32 @@ impl Backend {
         if !batch.is_empty() {
             st.undo.push(batch);
         }
+        report.undo_depth = st.undo.len() as u32;
+        Ok(report)
+    }
+
+    /// `delete_files_permanently`: removes the files from the disk with
+    /// `std::fs::remove_file` (no Recycle Bin), after the same checks as
+    /// `delete_files`. No undo batch is made and the undo history stays as
+    /// it is; the removed files are left out of the results like deleted
+    /// files. A read-only or locked file goes to `failed` with the OS
+    /// message (its attributes are not touched). The UI calls it only after
+    /// its own confirm dialog. Blocks; call it off the main thread.
+    pub fn delete_files_permanently(&self, file_ids: &[u32]) -> Result<DeleteReport, String> {
+        let targets = self.claim_for_delete()?;
+        let _busy = ShellBusy(self);
+        let (mut report, todo) = targets.check(file_ids);
+        for (id, path) in &todo {
+            match remove_permanently(path) {
+                Ok(()) => report.deleted.push(*id),
+                Err(e) => report.failed.push(DeleteFailure {
+                    file_id: *id,
+                    message: e.to_string(),
+                }),
+            }
+        }
+        let mut st = self.lock();
+        st.deleted.extend(report.deleted.iter().copied());
         report.undo_depth = st.undo.len() as u32;
         Ok(report)
     }
@@ -980,6 +1277,19 @@ mod tests {
             serde_json::to_value(&r).unwrap(),
             serde_json::json!({"restored": [4], "failed": [{"fileId": 5, "path": "p", "reason": "x"}],
                                "undoDepth": 0})
+        );
+        let c = ClipboardReport {
+            copied: vec![6, 7],
+            skipped: vec![Skipped {
+                file_id: 8,
+                reason: "not found".into(),
+            }],
+            cut: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            serde_json::json!({"copied": [6, 7], "skipped": [{"fileId": 8, "reason": "not found"}],
+                               "cut": true})
         );
         assert_eq!(
             serde_json::to_value(ScanStarted { scan_id: 9 }).unwrap(),

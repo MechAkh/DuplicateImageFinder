@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dupapp::backend::{
-    AppInfo, Backend, DeleteReport, PickedImage, RestoreReport, ScanEvents, ScanStarted, ThumbPlan,
-    ThumbReply,
+    AppInfo, Backend, ClipboardReport, DeleteReport, PickedImage, RestoreReport, ScanEvents,
+    ScanStarted, ThumbPlan, ThumbReply,
 };
 use dupapp::paths::AppPaths;
 use dupapp::thumbproto::LifoPool;
@@ -155,8 +155,31 @@ async fn auto_select(b: B<'_>, rule: KeepRule, folder: Option<String>) -> Result
 }
 
 #[tauri::command]
+async fn set_keep_rule(
+    b: B<'_>,
+    rule: KeepRule,
+    folder: Option<String>,
+) -> Result<Option<ScanResult>, String> {
+    blocking(&b, move |b| Ok(b.set_keep_rule(rule, folder.as_deref()))).await
+}
+
+#[tauri::command]
+async fn select_exact(
+    b: B<'_>,
+    rule: KeepRule,
+    folder: Option<String>,
+) -> Result<Vec<u32>, String> {
+    blocking(&b, move |b| Ok(b.select_exact(rule, folder.as_deref()))).await
+}
+
+#[tauri::command]
 async fn delete_files(b: B<'_>, file_ids: Vec<u32>) -> Result<DeleteReport, String> {
     blocking(&b, move |b| b.delete_files(&file_ids)).await
+}
+
+#[tauri::command]
+async fn delete_files_permanently(b: B<'_>, file_ids: Vec<u32>) -> Result<DeleteReport, String> {
+    blocking(&b, move |b| b.delete_files_permanently(&file_ids)).await
 }
 
 #[tauri::command]
@@ -177,6 +200,16 @@ async fn reveal_file(b: B<'_>, file_id: u32) -> Result<(), String> {
 #[tauri::command]
 fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
     app.clipboard().write_text(text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn copy_files(b: B<'_>, file_ids: Vec<u32>, cut: bool) -> Result<ClipboardReport, String> {
+    blocking(&b, move |b| b.copy_files(&file_ids, cut)).await
+}
+
+#[tauri::command]
+async fn sync_missing(b: B<'_>) -> Result<Vec<u32>, String> {
+    blocking(&b, |b| b.sync_missing()).await
 }
 
 #[tauri::command]
@@ -306,11 +339,16 @@ fn main() {
             cancel_scan,
             get_results,
             auto_select,
+            set_keep_rule,
+            select_exact,
             delete_files,
+            delete_files_permanently,
             undo_delete,
             open_file,
             reveal_file,
             copy_text,
+            copy_files,
+            sync_missing,
             cache_info,
             clear_cache,
             app_info,
