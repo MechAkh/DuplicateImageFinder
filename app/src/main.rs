@@ -1,4 +1,4 @@
-//! Duplicate Image Finder V2: the Tauri shell. Thin glue only: every
+//! Duplicate Image Finder: the Tauri shell. Thin glue only: every
 //! command forwards to `dupapp::backend::Backend` (docs/IPC.md).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -286,7 +286,9 @@ fn create_main_window(app: &tauri::App, window_pos: Option<(i32, i32)>) -> tauri
 }
 
 fn main() {
-    let paths = AppPaths::resolve();
+    // Before anything opens a file in the data folder, and before the
+    // WebView starts: move older data folders into place (DESIGN 12).
+    let paths = AppPaths::prepare();
     dupapp::crash::install(paths.crash_log.clone());
     let window_pos = dupapp::args::window_pos(std::env::args().skip(1));
     let backend = Arc::new(Backend::new(paths));

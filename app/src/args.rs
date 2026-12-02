@@ -27,15 +27,15 @@ mod tests {
     #[test]
     fn parses_window_pos() {
         assert_eq!(
-            window_pos(["app.exe", "--window-pos=2700,120"]),
-            Some((2700, 120))
+            window_pos(["app.exe", "--window-pos=640,120"]),
+            Some((640, 120))
         );
         assert_eq!(
             window_pos(["app.exe", "--window-pos=-1920,-5"]),
             Some((-1920, -5))
         );
         assert_eq!(window_pos(["app.exe"]), None);
-        assert_eq!(window_pos(["app.exe", "--window-pos=2700"]), None);
+        assert_eq!(window_pos(["app.exe", "--window-pos=640"]), None);
         assert_eq!(window_pos(["app.exe", "--window-pos=a,b"]), None);
         assert_eq!(window_pos(["app.exe", "--window-pos"]), None);
         assert_eq!(

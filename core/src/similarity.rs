@@ -599,7 +599,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dhash_collision_alone_does_not_pass() {
-        // V1 test_dhash_collision_alone_does_not_group, at the pair level.
+        // The Python version's test_dhash_collision_alone_does_not_group, at the pair level.
         let p = Params::new(90, false);
         let a = h(0b1011, 0);
         let b = h(0b1011, u64::MAX);

@@ -1,15 +1,16 @@
-# Duplicate Image Finder V2: design
+# Duplicate Image Finder: design
 
-A Rust remake of `..\DuplicateImageFinder` (Python/Tk, called "V1" below).
-V2 is a Tauri 2 app: a GUI-free Rust engine, a Windows shell crate, a thin
-Tauri shell, and a static HTML/CSS/JS UI in WebView2. The UI ↔ backend
+Duplicate Image Finder is a Tauri 2 app: a GUI-free Rust engine, a Windows
+shell crate, a thin Tauri shell, and a static HTML/CSS/JS UI in WebView2. The UI ↔ backend
 contract is in [IPC.md](IPC.md). This file is the authority for behaviour;
-when code and this file disagree, fix one of them on purpose.
+when code and this file disagree, fix one of them on purpose. Some
+sections compare with the earlier Python version (retired), called "the
+Python version" below, where that comparison explains a design choice.
 
 ## 1. Layout
 
 ```
-DuplicateImageFinderV2/
+DuplicateImageFinder/
 ├── Cargo.toml            workspace: core, img, shell, app
 ├── core/   (dupcore)     pure logic, no pixels: discovery, the IPC data
 │                         types, similarity, index, grouping, auto-select,
@@ -30,10 +31,10 @@ DuplicateImageFinderV2/
 │                         backend so it runs in a plain browser.
 ├── probe/                throwaway probes against real OS/library behaviour
 ├── docs/                 DESIGN.md, IPC.md
-└── build.bat             one-command release build → dist\DuplicateImageFinderV2.exe
+└── build.bat             one-command release build → dist\DuplicateImageFinder.exe
 ```
 
-House conventions from `..\CLAUDE.md` apply: logic lives in the GUI-free
+House conventions apply: logic lives in the GUI-free
 crate and is what the tests cover; every fast path has a brute-force
 cross-check test; deletion only ever goes to the Recycle Bin, with Undo;
 the cache degrades silently to a no-op; settings are parsed field by field
@@ -46,11 +47,11 @@ relying on it.
    directories (report each as a scan error). Canonicalise once per root
    (`dunce::canonicalize`, no `\\?\` prefix in anything shown or stored).
    Drop exact duplicate roots, and, when recursive, roots nested inside
-   another root. No per-file `realpath` (V1 did one per file).
+   another root. No per-file `realpath` (the Python version did one per file).
 2. Walk with `walkdir`, `follow_links(false)` (junctions and symlinks are
    not followed, so loops are impossible). Always skip directories named
-   `$RECYCLE.BIN` and `System Volume Information` (case-insensitive). V1
-   walked into `$RECYCLE.BIN` when a drive root was scanned, so files the
+   `$RECYCLE.BIN` and `System Volume Information` (case-insensitive). The
+   Python version walked into `$RECYCLE.BIN` when a drive root was scanned, so files the
    user had already deleted came back as "duplicates".
 3. Size, mtime and attributes come from the directory entry (on Windows the
    enumeration data, no extra syscall per file). mtime is kept in ns since
@@ -58,7 +59,7 @@ relying on it.
 4. Cloud placeholders: a file with `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`
    (0x400000), `FILE_ATTRIBUTE_RECALL_ON_OPEN` (0x40000) or
    `FILE_ATTRIBUTE_OFFLINE` (0x1000) is skipped and counted as
-   "online-only". Reading it would make OneDrive download it. V1 read them.
+   "online-only". Reading it would make OneDrive download it. The Python version read them.
 5. Extensions (case-insensitive):
    - native decoders: jpg jpeg jpe jfif png apng gif bmp dib tif tiff webp
      tga ppm pgm pbm pnm ico qoi
@@ -103,7 +104,7 @@ Each file is read **once** into memory (`std::fs::read`). Files over 512 MB
 are hashed by streaming and decoded from the path instead. From the bytes:
 
 1. **Content hash**: BLAKE3-256 of all bytes, computed for every file read
-   (cheap next to decoding; V1 re-read the file a second time for MD5).
+   (cheap next to decoding; the Python version read the file a second time for MD5).
    Byte-identical files share it. This works even when decoding fails.
 2. **Decode** with one size rule for every path (S = `DECODE_MIN_SIDE` =
    256): a decoder that can scale while decoding picks the smallest DCT
@@ -119,7 +120,7 @@ are hashed by streaming and decoded from the path instead. From the bytes:
    (12 MP JPEGs, 16 threads): WIC at S = 256 is 211–329 files/s against
    34–132 for `jpeg-decoder` and 50–86 for a full decode, and every
    candidate stayed within 4 bits on the test pairs. Over 500 12 MP JPEGs
-   plus 50 PNGs, the first scan runs at 1.03× V1 (360 vs 350 files/s,
+   plus 50 PNGs, the first scan runs at 1.03× the Python version (360 vs 350 files/s,
    medians of 3) while computing 8 variants, a colour grid and BLAKE3; the
    decode is about 80 % of the time per file.
 3. **Orientation**: read EXIF orientation (`kamadak-exif`, from the bytes;
@@ -151,8 +152,8 @@ are hashed by streaming and decoded from the path instead. From the bytes:
    fly (16×16 dihedral map). Undecodable files carry zeros.
 10. Undecodable but readable files keep their content hash, size and mtime,
    with `decodable = false`: they still form exact-copy groups (shown with a
-   placeholder), and never enter the near-duplicate search. V1 dropped
-   them, so two copies of the same HEIC were never found.
+   placeholder), and never enter the near-duplicate search. The Python version
+   dropped them, so two copies of the same HEIC were never found.
 
 Any change to steps 2-9 that alters output bumps `ALGO_VERSION` (the cache
 rejects rows from another version). Version 3 added the detail grid, so the
@@ -164,9 +165,9 @@ first scan after the update fingerprints every file again.
 - `pass(a, b)` ⇔ `ham(a.dhash, b.dhash) ≤ max_dist` **and**
   `ham(a.phash, b.phash) ≤ max_dist` **and**
   `colour_dist(a, b) ≤ colour_tol(min_match)`.
-  The dual-hash gate is V1's core idea and stays: dHash alone collides on
-  flat images, pHash alone misses fine texture. The colour gate is new: V1
-  hashed greyscale only, so recoloured graphics (the same icon in red and
+  The dual-hash gate is the Python version's core idea and stays: dHash alone collides on
+  flat images, pHash alone misses fine texture. The colour gate is new: the
+  Python version hashed greyscale only, so recoloured graphics (the same icon in red and
   in blue) and flat images of different colours (black vs white) matched.
 - `colour_dist` = mean over the 16 cells of max(|ΔR|, |ΔG|, |ΔB|) / 255.
   `colour_tol(m) = clamp(0.03 + (100 − m) × 0.002, 0.03, 0.09)` (0.05 at
@@ -252,10 +253,10 @@ set that brute force finds.
 
 ## 6. Grouping (`core::group`): clique, not chain
 
-V1 used union-find, which chains: A≈B and B≈C put A and C in one group even
+The Python version used union-find, which chains: A≈B and B≈C put A and C in one group even
 when A and C are not alike. Auto-select could then delete C as a "duplicate"
 of a kept A it does not resemble, and the shown match could sit below the
-threshold. V2 builds groups in which **every pair** passes:
+threshold. This app builds groups in which **every pair** passes:
 
 1. **Units**: files with the same content hash form an exact set.
    Decodable files with identical (dHash, pHash, colour signature, detail
@@ -339,7 +340,7 @@ returned.
   volume's `MaxCapacity`
   (`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{GUID}`,
   in MB). If that value cannot be read, the limit is 1 GiB. Both checks
-  stay. V1 used Send2Trash with
+  stay. The Python version used Send2Trash with
   `FOF_NOCONFIRMATION`, which in exactly those cases deletes permanently
   without asking. Probe the refusal on a `\\localhost\C$\…` path, and probe
   how returning a failure from `PreDeleteItem` affects the other items in
@@ -351,7 +352,7 @@ returned.
   original path, do not overwrite: report a conflict. No dialogs ever
   (`FOF_NOERRORUI | FOF_NOCONFIRMATION | FOF_SILENT`, and never a
   confirmation that could appear). The Recycle Bin must show no ghost entry
-  afterwards (the `$I` file goes with it). V1 matched by original path
+  afterwards (the `$I` file goes with it). The Python version matched by original path
   only, so an older recycled file with the same path was restored as well.
 - **Reveal**: `SHOpenFolderAndSelectItems`; fallback `explorer.exe` with a
   raw command line `/select,"<path>"`, built by a pure function pinned by a
@@ -366,7 +367,7 @@ returned.
 ## 9. Fingerprint cache (`core::cache`)
 
 SQLite (`rusqlite`, bundled), WAL, at
-`%LOCALAPPDATA%\DuplicateImageFinderV2\fingerprints.sqlite3`.
+`%LOCALAPPDATA%\DuplicateImageFinder\fingerprints.sqlite3`.
 
 - Key: the normalised path (absolute, no `\\?\`, lower-cased). Paths that
   are not valid Unicode are never cached.
@@ -380,7 +381,7 @@ SQLite (`rusqlite`, bundled), WAL, at
 - Lookups are batched (or a temp-table join); writes go through one writer
   thread in transactions of ~1,000 rows, so a cancelled scan keeps what it
   hashed.
-- Hits refresh `used_at` in batches. V1 never did (`touch()` was never
+- Hits refresh `used_at` in batches. The Python version never did (`touch()` was never
   called), so pruning evicted the rows that were used most.
 - Prune after each scan: rows unused for 180 days; cap 1,000,000 rows.
 - Clear: `DELETE`, then `VACUUM` outside any transaction.
@@ -406,9 +407,10 @@ Undecodable files → an error the app maps to HTTP 415.
 - JPEG decode: compare the scaled-IDCT decoder against a full decode, for
   speed (files/s) and hash drift (Hamming distance) on 12-24 MP JPEGs.
 - Throughput: a cold scan and a cached rescan of a generated set (≥ 500
-  JPEGs at 4000×3000 plus PNGs), reporting files/s. If V1's venv exists,
-  run V1's engine on the same set for a comparison. This is read-only and
-  only uses generated folders.
+  JPEGs at 4000×3000 plus PNGs), reporting files/s. The comparison with the Python version's engine
+  (1.03×, section 3) was measured on the same set while that version still
+  existed; its probe is gone. This is read-only and only uses generated
+  folders.
 - Grouping: 200,000 synthetic fingerprints at 90 % and at 80 %, with time
   for search plus grouping.
 - **Detail check** (`img_probes/src/bin/img_detail.rs`, output
@@ -463,13 +465,49 @@ Undecodable files → an error the app maps to HTTP 415.
 
 ## 12. Settings (`core::settings`)
 
-`%LOCALAPPDATA%\DuplicateImageFinderV2\settings.json`, parsed from a
+`%LOCALAPPDATA%\DuplicateImageFinder\settings.json`, parsed from a
 `serde_json::Value` field by field: a missing, wrong-typed or out-of-range
 field keeps its default; the rest of the file is still used. Written as
 `settings.json.tmp`, then renamed over the original. Fields and defaults
 are in IPC.md (`Settings`). The folder list is deliberately **not** saved
-(V1's choice, kept). Window size and position are saved by Tauri's
-window-state plugin.
+(the Python version's choice, kept). Window size and position are saved by
+Tauri's window-state plugin.
+
+### Data folder
+
+The app's files (`settings.json`, `fingerprints.sqlite3`, `crash.log`) live
+in `%LOCALAPPDATA%\DuplicateImageFinder`, which holds the marker file
+`app-data.json` (`{"app": "DuplicateImageFinder", "format": 1}`). Tauri
+keeps two more folders, named by the identifier `local.duplicateimagefinder`:
+the WebView2 profile in `%LOCALAPPDATA%\local.duplicateimagefinder\EBWebView`
+and the window state in `%APPDATA%\local.duplicateimagefinder\.window-state.json`.
+
+Releases up to 2.4.0 used `%LOCALAPPDATA%\DuplicateImageFinderV2` and the
+identifier `local.duplicateimagefinder.v2`. The Python version used
+`%LOCALAPPDATA%\DuplicateImageFinder` itself, with files of the same names
+in another format. So once at start-up, before anything opens a file there
+and before the WebView starts (`app\src\paths.rs`, `AppPaths::prepare`):
+
+1. If `%LOCALAPPDATA%\DuplicateImageFinder` exists without `app-data.json`,
+   it is foreign data: it is renamed to `DuplicateImageFinder.python-backup`
+   (or `…-2`, `…-3`, … when that exists). Nothing is deleted.
+2. If `%LOCALAPPDATA%\DuplicateImageFinderV2` exists and
+   `%LOCALAPPDATA%\DuplicateImageFinder` does not (now), the old folder is
+   renamed to the new name.
+3. The folder is created if needed and the marker is written if missing.
+4. If `%APPDATA%\local.duplicateimagefinder.v2` exists and
+   `%APPDATA%\local.duplicateimagefinder` does not, it is renamed, so the
+   saved window size and position carry over. The old WebView2 profile
+   (`%LOCALAPPDATA%\local.duplicateimagefinder.v2`) is not moved: the UI
+   keeps nothing in it, and the WebView creates a new one.
+
+Every step is best effort and never stops the app. When step 1 fails (a
+file is locked, or no backup name up to `-999` is free), the foreign folder
+stays untouched, this start uses `%LOCALAPPDATA%\DuplicateImageFinderV2`
+instead, and the next start tries again. When step 2 fails, the app starts
+with fresh data. The decision is a pure
+function (`plan_data_dir`, `plan_window_state`), tested with simulated and
+temporary folders, never with the real `%LOCALAPPDATA%`.
 
 ## 13. Find by image (`core::query`)
 

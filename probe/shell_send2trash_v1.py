@@ -1,11 +1,12 @@
-"""Probe: what V1's Send2Trash does with a file on a path without a Recycle Bin.
+"""Probe: what Send2Trash (the delete path of the earlier Python version,
+retired) does with a file on a path without a Recycle Bin.
 
 Creates one probe file in a fresh %TEMP% subfolder, calls send2trash on it
 through \\\\localhost\\C$\\..., and reports whether the file is gone and whether
-the Recycle Bin lists it (by original folder). Run with V1's venv:
+the Recycle Bin lists it (by original folder). Run with a Python that has
+the Send2Trash package installed (for example a venv in probe\\.venv):
 
-    py -3 -B %USERPROFILE%\\.claude\\tools\\window_guard.py -- \\
-        <V1>\\.venv\\Scripts\\python.exe -B probe\\shell_send2trash_v1.py
+    probe\\.venv\\Scripts\\python.exe -B probe\\shell_send2trash_v1.py
 
 The file is our own temp file, so a permanent loss is harmless.
 """

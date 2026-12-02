@@ -1,9 +1,9 @@
 @echo off
 REM ===================================================================
-REM  Duplicate Image Finder V2 - Windows build script
+REM  Duplicate Image Finder - Windows build script
 REM  Double-click this file, or run it in a Command Prompt.
 REM  Requires the Rust toolchain (rustup, MSVC) and the WebView2 runtime.
-REM  Produces:  dist\DuplicateImageFinderV2.exe   (single standalone file)
+REM  Produces:  dist\DuplicateImageFinder.exe   (single standalone file)
 REM ===================================================================
 
 setlocal
@@ -25,8 +25,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo [2/3] Building DuplicateImageFinderV2.exe (release)...
-"%CARGO%" build --release -p dupapp --bin DuplicateImageFinderV2
+echo [2/3] Building DuplicateImageFinder.exe (release)...
+"%CARGO%" build --release -p dupapp --bin DuplicateImageFinder
 if errorlevel 1 (
     echo  ERROR: cargo build failed.
     pause
@@ -36,18 +36,18 @@ if errorlevel 1 (
 echo.
 echo [3/3] Copying to dist\ ...
 if not exist dist mkdir dist
-copy /y "%CARGO_TARGET_DIR%\release\DuplicateImageFinderV2.exe" "dist\DuplicateImageFinderV2.exe" >nul
+copy /y "%CARGO_TARGET_DIR%\release\DuplicateImageFinder.exe" "dist\DuplicateImageFinder.exe" >nul
 if errorlevel 1 (
     echo  ERROR: could not copy the exe to dist\. Is the app still running?
     pause
     exit /b 1
 )
-for %%F in ("dist\DuplicateImageFinderV2.exe") do set "SIZE=%%~zF"
+for %%F in ("dist\DuplicateImageFinder.exe") do set "SIZE=%%~zF"
 
 echo.
 echo ===================================================================
 echo  DONE.  Your program is here:
-echo     %cd%\dist\DuplicateImageFinderV2.exe   (%SIZE% bytes)
+echo     %cd%\dist\DuplicateImageFinder.exe   (%SIZE% bytes)
 echo  You can copy that single .exe anywhere and run it.
 echo ===================================================================
 pause

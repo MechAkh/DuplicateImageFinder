@@ -1,9 +1,14 @@
-"""Smoke test of the built app, dist\\DuplicateImageFinderV2.exe, over CDP.
+"""Smoke test of the built app, dist\\DuplicateImageFinder.exe, over CDP.
 
-    py -3 -B %USERPROFILE%\\.claude\\tools\\window_guard.py --limit 3 -- py -3 -B probe\\app_smoke.py
+    py -3 -B probe\\app_smoke.py [--window-pos X,Y]
+
+It opens the app's window, so it is run by hand, never from an automatic
+test run. --window-pos puts the
+window at these physical screen coordinates (default 100,100); the app
+then neither restores nor saves its window state.
 
 Steps: generate the test pictures (cargo example app_make_images), start the
-exe as a direct child with --window-pos=2700,120 (the internal display) and
+exe as a direct child with --window-pos and
 WebView2 remote debugging on port 9341, then over the Chrome DevTools
 Protocol: the Tauri API is there and the UI is not in mock mode, no CSP
 violation, start_scan and its scan-finished, get_results has 2 groups, a
@@ -30,6 +35,7 @@ Exit code 0 = every check passed.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import ctypes
 import ctypes.wintypes as wt
@@ -46,11 +52,13 @@ import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(ROOT, "dist", "DuplicateImageFinderV2.exe")
+EXE = os.path.join(ROOT, "dist", "DuplicateImageFinder.exe")
 OUT = os.path.join(ROOT, "probe", "out")
 DOCS_SHOT = os.path.join(ROOT, "docs", "screenshot.png")
 VERSION = "2.4.0"
 PORT = 9341
+# Where the app's window goes (--window-pos X,Y on the command line).
+WINDOW_POS = "100,100"
 # The UI shows full folder paths and docs\screenshot.png is public, so the
 # pictures go under a temp base whose path holds no user name.
 PUBLIC_TEMP = r"C:\Windows\Temp"
@@ -323,11 +331,11 @@ def run(tmp: str) -> None:
     step("generate pictures", len(os.listdir(images)) == 9, images)
 
     if any(windows_of_name()):
-        raise RuntimeError("DuplicateImageFinderV2.exe is already running; close it first")
+        raise RuntimeError("DuplicateImageFinder.exe is already running; close it first")
 
     env = dict(os.environ)
     env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--remote-debugging-port={PORT}"
-    proc = subprocess.Popen([EXE, "--window-pos=2700,120"], env=env, cwd=tmp)
+    proc = subprocess.Popen([EXE, f"--window-pos={WINDOW_POS}"], env=env, cwd=tmp)
     try:
         drive(proc, images)
     finally:
@@ -336,12 +344,12 @@ def run(tmp: str) -> None:
 
 def windows_of_name() -> list[str]:
     r = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq DuplicateImageFinderV2.exe", "/FO", "CSV", "/NH"],
+        ["tasklist", "/FI", "IMAGENAME eq DuplicateImageFinder.exe", "/FO", "CSV", "/NH"],
         capture_output=True,
         text=True,
         creationflags=NO_WINDOW,
     )
-    return [l for l in r.stdout.splitlines() if "DuplicateImageFinderV2.exe" in l]
+    return [l for l in r.stdout.splitlines() if "DuplicateImageFinder.exe" in l]
 
 
 def drive(proc: subprocess.Popen, images: str) -> None:
@@ -802,12 +810,32 @@ def make_temp() -> str:
     """A temp folder under PUBLIC_TEMP when it is writable, else the normal
     temp folder (then the docs screenshot is not refreshed)."""
     try:
-        return tempfile.mkdtemp(prefix="dif2_smoke_", dir=PUBLIC_TEMP)
+        return tempfile.mkdtemp(prefix="dif_smoke_", dir=PUBLIC_TEMP)
     except OSError:
-        return tempfile.mkdtemp(prefix="dif2_smoke_")
+        return tempfile.mkdtemp(prefix="dif_smoke_")
+
+
+def parse_args() -> None:
+    global WINDOW_POS
+    p = argparse.ArgumentParser(description="Smoke test of the built app.")
+    p.add_argument(
+        "--window-pos",
+        default=WINDOW_POS,
+        metavar="X,Y",
+        help=f"physical screen position of the app's window (default {WINDOW_POS})",
+    )
+    a = p.parse_args()
+    x, _, y = a.window_pos.partition(",")
+    try:
+        int(x)
+        int(y)
+    except ValueError:
+        p.error(f"--window-pos needs X,Y, got {a.window_pos!r}")
+    WINDOW_POS = f"{int(x)},{int(y)}"
 
 
 def main() -> int:
+    parse_args()
     if not os.path.isfile(EXE):
         print(f"missing {EXE}: run build.bat first")
         return 2

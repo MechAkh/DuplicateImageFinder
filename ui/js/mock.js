@@ -304,7 +304,7 @@ export function createMockBackend(params) {
   const nGroups = Number(params.get("groups")) || (flags.has("large") ? 20000 : flags.has("none") ? 0 : 600);
   let settings = { ...DEFAULT_SETTINGS };
   try {
-    const saved = JSON.parse(localStorage.getItem("dif2-mock-settings") || "null");
+    const saved = JSON.parse(localStorage.getItem("dif-mock-settings") || "null");
     if (saved) settings = { ...settings, ...saved };
   } catch { /* storage unavailable */ }
   const listeners = { "scan-progress": new Set(), "scan-finished": new Set() };
@@ -464,7 +464,7 @@ export function createMockBackend(params) {
         useCache: !!s.useCache, keepRule: s.keepRule === "preferFolder" ? "highestResolution" : s.keepRule,
         groupSort: s.groupSort, thumbSize: clamp(s.thumbSize, 120, 360, 200), theme: s.theme,
       };
-      try { localStorage.setItem("dif2-mock-settings", JSON.stringify(settings)); } catch { /* ignore */ }
+      try { localStorage.setItem("dif-mock-settings", JSON.stringify(settings)); } catch { /* ignore */ }
       return { ...settings };
     },
     set_window_theme: () => null,

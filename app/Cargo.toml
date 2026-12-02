@@ -3,7 +3,7 @@ name = "dupapp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Duplicate Image Finder V2: the Tauri 2 shell"
+description = "Duplicate Image Finder: the Tauri 2 shell"
 publish = false
 
 [lib]
@@ -13,7 +13,7 @@ path = "src/lib.rs"
 # The app. No unit tests here: the test harness would link Tauri (and its
 # comctl32 v6 imports) without the manifest that tauri-build embeds.
 [[bin]]
-name = "DuplicateImageFinderV2"
+name = "DuplicateImageFinder"
 path = "src/main.rs"
 test = false
 

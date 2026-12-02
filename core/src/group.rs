@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn dhash_collision_alone_does_not_group() {
-        // Port of V1 test_dhash_collision_alone_does_not_group.
+        // Port of the Python version's test_dhash_collision_alone_does_not_group.
         let mut files = vec![
             rec("a.png", 10, fp_from(&hashes(0b1011, 0), 1, 10)),
             rec("b.png", 20, fp_from(&hashes(0b1011, u64::MAX), 2, 10)),

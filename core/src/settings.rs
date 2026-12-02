@@ -11,13 +11,13 @@ use serde_json::Value;
 use crate::model::{GroupSort, KeepRule, Settings, Theme};
 
 /// The app's data folder name under `%LOCALAPPDATA%`.
-pub const APP_DIR: &str = "DuplicateImageFinderV2";
+pub const APP_DIR: &str = "DuplicateImageFinder";
 /// Allowed `thumbSize` range.
 pub const THUMB_MIN: u32 = 120;
 /// Allowed `thumbSize` range.
 pub const THUMB_MAX: u32 = 360;
 
-/// `%LOCALAPPDATA%\DuplicateImageFinderV2`, or `None` when the variable is
+/// `%LOCALAPPDATA%\DuplicateImageFinder`, or `None` when the variable is
 /// not set.
 pub fn data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(APP_DIR))

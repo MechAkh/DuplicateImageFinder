@@ -2,12 +2,8 @@
 
 This file guides Claude Code when working in this repository.
 
-> Cross-project conventions and machine facts shared with the sibling
-> projects live in the parent folder's `..\CLAUDE.md`, not here. This file
-> covers only what is specific to **this** project: Duplicate Image Finder
-> V2 (Rust + Tauri 2, version 2.4.0). V1 is `..\DuplicateImageFinder`
-> (Python + Tk). The UI is shared with `..\DuplicateVideoFinderV2` (see
-> "App family").
+> Duplicate Image Finder (Rust + Tauri 2, version 2.4.0). The UI is shared
+> with the sibling app Duplicate Video Finder (see "App family").
 
 ## Commands
 
@@ -16,7 +12,7 @@ C++ build tools. Node is not needed: the UI is static HTML/CSS/JS with no
 build step. Run all commands from the project root.
 
 ```bat
-:: Release build: cargo build --release -p dupapp --bin DuplicateImageFinderV2
+:: Release build: cargo build --release -p dupapp --bin DuplicateImageFinder
 :: with CARGO_TARGET_DIR=target, then copies the exe to dist\. Ends with a pause.
 build.bat
 ```
@@ -27,14 +23,15 @@ cargo test --workspace
 cargo test -p dupcore     # 100 tests
 cargo test -p dupimg      # 24 tests
 cargo test -p dupshell    # 18 tests, 1 ignored (it writes the real clipboard)
-cargo test -p dupapp      # 27 tests
+cargo test -p dupapp      # 43 tests
 
 # Lint and format
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 
-# Smoke test of the built exe (dist\DuplicateImageFinderV2.exe)
-py -3 -B probe\app_smoke.py
+# Smoke test of the built exe (dist\DuplicateImageFinder.exe); opens the
+# app's window, so run it by hand
+py -3 -B probe\app_smoke.py [--window-pos X,Y]
 
 # UI without the backend (mock backend), then open http://127.0.0.1:5179/
 py -3 -m http.server 5179 --directory ui
@@ -43,7 +40,8 @@ py -3 -m http.server 5179 --directory ui
 - The dupshell and dupapp tests move temporary files into the real Recycle
   Bin and restore them.
 - The smoke test starts the exe with remote debugging on port 9341 at
-  `--window-pos=2700,120`, scans generated images, checks groups,
+  `--window-pos` (default `100,100`; the app then neither restores nor
+  saves its window state), scans generated images, checks groups,
   thumbnails, delete and undo, then a find-by-image scan and copy/cut
   (it overwrites the clipboard and leaves one space on it), and saves
   `probe\out\app_smoke.png` and `probe\out\app_smoke_query.png`.
@@ -59,21 +57,15 @@ py -3 -m http.server 5179 --directory ui
   `?mock=query,none` shows its no-match state; `moved` makes
   `sync_missing` return the files of the last cut once). Inside the app the mock loads only with `?mock`; without
   the backend the app shows an error page.
-- On this PC, run every test suite, and anything that starts programs,
-  through the window guard:
-
-  ```powershell
-  py -3 -B $env:USERPROFILE\.claude\tools\window_guard.py -- <command>
-  ```
-
-- Start app windows only at `--window-pos=2700,120` or further right (the
-  internal display).
+- A test or probe must not open a window: a child program is started
+  without one (`CREATE_NO_WINDOW` in Python). `cargo test` opens none. A
+  manual run of the app, or of the smoke test, is up to the developer.
 
 ## Architecture
 
 ```
 Cargo.toml          workspace: core, img, shell, app (version 2.4.0, edition 2024)
-build.bat           release build → dist\DuplicateImageFinderV2.exe
+build.bat           release build → dist\DuplicateImageFinder.exe
 core\   dupcore     engine, no GUI: discover, similarity, index (MIH/brute),
                     group, query (find by image), select (auto-select), cache
                     (SQLite), settings, scan
@@ -83,8 +75,9 @@ shell\  dupshell    Recycle Bin (IFileOperation, pre-check, restore),
                     Explorer)
 app\    dupapp      Tauri 2 app: backend.rs (all logic, no Tauri types),
                     main.rs (commands, events, window), thumbproto.rs
-                    (thumb:// protocol), fingerprint.rs, paths.rs, args.rs,
-                    crash.rs; tests\backend.rs
+                    (thumb:// protocol), fingerprint.rs, paths.rs (data
+                    folder and its start-up migration), args.rs, crash.rs;
+                    tests\backend.rs
 ui\                 static frontend: index.html, css\tokens.css, css\app.css,
                     js\ (api, contextmenu, dialogs, dom, format, grouplist,
                     keyboard, layout, main, mock, panels, results, sidebar,
@@ -112,12 +105,12 @@ probe\              probes and benchmarks
   constants. When code and DESIGN.md disagree, fix one of them on purpose.
 - Probes (`probe\`): `shell_recycle.rs` (Recycle Bin behaviour, cases 1–7,
   including the too-big file), `shell_clipboard.rs` (files on the clipboard,
-  with and without an owner window), `shell_send2trash_v1.py` (V1's delete
-  path),
+  with and without an owner window), `shell_send2trash_v1.py` (the delete
+  path of the earlier Python version, retired; needs the Send2Trash
+  package),
   `img_probes\` (decoder speed and accuracy, colour gate calibration,
   codecs, `img_detail` for the detail check, output in
-  `probe\out\detail\`), `img_throughput_v1.py` (V2 vs V1 speed, needs V1's
-  `.venv`),
+  `probe\out\detail\`),
   `core_bench_group\` (search and grouping benchmark), `app_make_images.rs`
   (test images for the smoke test), `app_smoke.py`.
 
@@ -128,8 +121,9 @@ accent, the name, the icon glyph and the media-specific parts differ. A UI
 change in one app is ported to the other in the same piece of work, or
 recorded as a known difference in both CLAUDE.md files.
 
-- The sibling is `..\DuplicateVideoFinderV2`. This app's `ui\` is a port of
-  its `ui\`, with this app's own adapter in `ui\js\api.js` over the
+- The sibling is Duplicate Video Finder
+  (https://github.com/MechAkh/DuplicateVideoFinder). This app's `ui\` is a
+  port of its `ui\`, with this app's own adapter in `ui\js\api.js` over the
   unchanged `docs\IPC.md`. The accent here is teal (dark `#5CCBC2`, light
   `#0A756E`).
 - Files identical in both apps today: `ui\js\state.js`, `format.js`,
@@ -190,8 +184,8 @@ recorded as a known difference in both CLAUDE.md files.
   to the member order), and `auto_select` == every member but member 0 of
   that view (DESIGN section 7). Find by image: Best is the search image.
 - **Undo restores the exact recorded `$R` item, never by path.** A restore
-  by path can bring back an older recycled file with the same path (V1's
-  bug).
+  by path can bring back an older recycled file with the same path (the
+  bug of the earlier Python version).
 - **Any change to fingerprint output bumps `dupimg::ALGO_VERSION`** (now 3,
   the detail grid): decode, orientation, grey base, hashes, colour grid,
   detail grid. The cache rejects rows from another version; without the
@@ -213,7 +207,8 @@ recorded as a known difference in both CLAUDE.md files.
   Explorer does the copy or the move on Paste. The search image is never
   cut. Files that left the disk are found by `sync_missing` and left out
   like deleted files, without an undo entry (DESIGN section 14). No test
-  in `cargo test` may write the real clipboard: the user works on this PC.
+  in `cargo test` may write the real clipboard: it belongs to the person
+  at the computer.
 - **The scan uses the global rayon pool** (`ScanOptions.threads = None`).
   dupimg keeps one COM init and one WIC factory per worker thread, for the
   thread's life (DESIGN section 3).
@@ -225,23 +220,29 @@ recorded as a known difference in both CLAUDE.md files.
   cache", never a failed scan. Settings are parsed field by field and
   written atomically.
 - **Results are a contact sheet that wraps, never a horizontal strip.** A
-  large group is read by scrolling down (house rule of the parent folder).
-- **Every code change ends with `build.bat` rebuilt** (house rule of the
-  parent folder). Give the path of `dist\DuplicateImageFinderV2.exe` in the
-  report.
+  large group is read by scrolling down.
+- **Every code change ends with `build.bat` rebuilt.** Give the path of
+  `dist\DuplicateImageFinder.exe` in the report.
+- **The data folder carries the marker `app-data.json`.** At start-up,
+  `AppPaths::prepare` moves foreign data (a folder without the marker: the
+  retired Python version used the same folder name) to
+  `DuplicateImageFinder.python-backup`, moves the 2.4.0 folder
+  `DuplicateImageFinderV2` and the window state of the identifier
+  `local.duplicateimagefinder.v2` into place, and never deletes anything
+  (DESIGN section 12, "Data folder"). Its tests use temporary folders only.
 
 ## Traps
 
-- Agents that worked in parallel each used their own target dir
-  (`target-core`, `target-img`, `target-shell`); `build.bat` uses
-  `target\`. Set `CARGO_BUILD_JOBS=4` on this PC.
+- `build.bat` uses `target\` and sets `CARGO_BUILD_JOBS=4` unless it is
+  already set. A parallel build in another target dir (`target-*`, ignored
+  by git) does not block it.
 - A process started from the Claude desktop app may see a redirected
   (MSIX-virtualised) `%APPDATA%` or `%LOCALAPPDATA%`. That is expected; do
   not "fix" it in code.
 - The smoke test closes the app with WM_CLOSE to the "Tauri Window" class
   window only. WM_CLOSE to tao's hidden "Tao Thread Event Target" window
   hangs the app.
-- The smoke test uses the real `%LOCALAPPDATA%\DuplicateImageFinderV2`
+- The smoke test uses the real `%LOCALAPPDATA%\DuplicateImageFinder`
   (settings and cache), and it refuses to run while the app is open (the
   app is single instance).
 - `probe\img_probes` and `tools\make_icons` are separate cargo workspaces
